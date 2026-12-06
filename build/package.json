@@ -1,0 +1,9 @@
+{
+  "name": "onlyoffice-ds-div-minify",
+  "private": true,
+  "description": "Minification du sdkjs patché (terser épinglé par package-lock.json)",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "terser": "5.51.4"
+  }
+}

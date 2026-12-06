@@ -1,0 +1,16 @@
+{
+  "services": {
+    "CoAuthoring": {
+      "expire": {
+        "files": 300,
+        "filesCron": "0 * * * * *"
+      },
+      "autoAssembly": {
+        "enable": false
+      }
+    }
+  },
+  "wopi": {
+    "enable": false
+  }
+}

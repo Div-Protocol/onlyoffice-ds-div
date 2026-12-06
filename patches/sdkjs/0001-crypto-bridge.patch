@@ -1,0 +1,305 @@
+diff --git a/common/cryptoBridge.js b/common/cryptoBridge.js
+new file mode 100644
+index 00000000..efc43519
+--- /dev/null
++++ b/common/cryptoBridge.js
+@@ -0,0 +1,287 @@
++/*
++ * (c) Copyright Ascensio System SIA 2010-2026
++ *
++ * This program is a free software product. You can redistribute it and/or
++ * modify it under the terms of the GNU Affero General Public License (AGPL)
++ * version 3 as published by the Free Software Foundation, together with the
++ * additional terms provided in the LICENSE file.
++ *
++ * Modifications (c) 2026 DIV Protocol, released under the same license.
++ */
++
++"use strict";
++
++/**
++ * postMessage crypto bridge.
++ *
++ * sdkjs 10 delegates end-to-end encryption to an integrator object, AscCommon.CryptoProvider, created by
++ * AscCommon.createCryptoProvider(editorConfig.encryptionKeys) (apiBase.js). No implementation ships with
++ * the open source editor. This file provides one that forwards every request to the page that embeds the
++ * editor (window.parent) over postMessage. The integrator page holds the keys and does the cryptography;
++ * the Document Server only ever relays and stores ciphertext.
++ *
++ * Activation: editorConfig.encryptionKeys = { "cryptoMode": 1, "hostOrigin": "https://drive.example" }.
++ * Without "hostOrigin" the provider is not created (the editor stays in plain mode).
++ *
++ * Protocol (all messages are plain objects carrying "ooCryptoBridge": 1):
++ *   editor -> host   { id, method, args }            request; the host answers with the same id
++ *   host   -> editor { id, result } | { id, error }   answer to a request
++ *   host   -> editor { event, args }                  host-initiated message
++ * Requests: "init" {info, documentId, userId}, "encryption" <obj> (no answer: the host replies with the
++ *   "onEncryption" event), "openFile" {title, url} -> {stream: ArrayBuffer, media: {name: ArrayBuffer}},
++ *   "buildFile" {bin: ArrayBuffer, media: [names]} -> {file: ArrayBuffer, ext}, "downloadAs" {data, fileType},
++ *   "saved" {ok}, "execCommand" {command, param}, "systemMessage" <obj>.
++ * Events: "onEncryption" <obj> (forwarded to api.pluginMethod_OnEncryption), "save" (build, encrypt and
++ *   send the file to the Document Server through POST /savefile).
++ * Until the host answers "init", encryption requests are queued, never sent in clear.
++ */
++(function(window, undefined)
++{
++	var BRIDGE_KEY = "ooCryptoBridge";
++	var HEADER = "ENCRYPTED;";
++
++	function getApi()
++	{
++		return window["Asc"]["editor"] ? window["Asc"]["editor"] : window.editor;
++	}
++
++	function CPostMessageCryptoProvider(info)
++	{
++		this.info = info || {};
++		this.hostOrigin = this.info["hostOrigin"];
++		this.cryptoMode = parseInt(this.info["cryptoMode"] || "1");
++		this.ready = false;
++		this.queue = [];
++		this.nextId = 1;
++		this.pending = {};
++		this.mediaUrls = {};
++		this.saving = false;
++
++		var t = this;
++		window.addEventListener("message", function(e) { t.onMessage(e); }, false);
++		this.request("init", {
++			"info": this.info,
++			"documentId": getApi() ? getApi().documentId : undefined,
++			"userId": this.info["userId"]
++		}, function(err) {
++			if (err)
++			{
++				t.fatal("init: " + err);
++				return;
++			}
++			t.ready = true;
++			var q = t.queue;
++			t.queue = [];
++			for (var i = 0; i < q.length; i++)
++				t.post(q[i]);
++		}, true);
++	}
++
++	CPostMessageCryptoProvider.prototype.post = function(msg)
++	{
++		msg[BRIDGE_KEY] = 1;
++		var transfer = [];
++		var args = msg["args"];
++		if (args && args["bin"] instanceof ArrayBuffer)
++			transfer.push(args["bin"]);
++		window.parent.postMessage(msg, this.hostOrigin, transfer);
++	};
++	CPostMessageCryptoProvider.prototype.send = function(msg, bypassQueue)
++	{
++		if (!this.ready && !bypassQueue)
++		{
++			this.queue.push(msg);
++			return;
++		}
++		this.post(msg);
++	};
++	CPostMessageCryptoProvider.prototype.request = function(method, args, callback, bypassQueue)
++	{
++		var id = this.nextId++;
++		if (callback)
++			this.pending[id] = callback;
++		this.send({"id": id, "method": method, "args": args}, bypassQueue);
++	};
++	CPostMessageCryptoProvider.prototype.notify = function(method, args)
++	{
++		this.send({"method": method, "args": args});
++	};
++	CPostMessageCryptoProvider.prototype.onMessage = function(e)
++	{
++		if (e.source !== window.parent || e.origin !== this.hostOrigin)
++			return;
++		var msg = e.data;
++		if (!msg || msg[BRIDGE_KEY] !== 1)
++			return;
++
++		if (msg["id"] !== undefined && this.pending[msg["id"]])
++		{
++			var cb = this.pending[msg["id"]];
++			delete this.pending[msg["id"]];
++			cb(msg["error"], msg["result"]);
++			return;
++		}
++
++		switch (msg["event"])
++		{
++			case "onEncryption":
++			{
++				var api = getApi();
++				if (api)
++					api["pluginMethod_OnEncryption"](msg["args"]);
++				break;
++			}
++			case "save":
++			{
++				this.saveFile();
++				break;
++			}
++		}
++	};
++	CPostMessageCryptoProvider.prototype.fatal = function(text)
++	{
++		var api = getApi();
++		if (api)
++			api.sendEvent("asc_onError", Asc.c_oAscError.ID.DataEncrypted, Asc.c_oAscError.Level.Critical);
++		if (window.console)
++			window.console.error("crypto bridge: " + text);
++	};
++
++	// --- state -------------------------------------------------------------------------------------------
++	CPostMessageCryptoProvider.prototype.getCryptoMode = function() { return this.cryptoMode; };
++	CPostMessageCryptoProvider.prototype.setCryptoMode = function(mode)
++	{
++		// sdkjs turns encryption off after an error reported by the integrator. Never fall back to clear
++		// text: report it and keep the mode, the editor is already in an error state.
++		if (0 === mode)
++			this.fatal("encryption disabled by the editor");
++	};
++	CPostMessageCryptoProvider.prototype.isEncryptionRunning = function() { return this.cryptoMode > 0; };
++	CPostMessageCryptoProvider.prototype.getEncryptedHeader = function() { return HEADER; };
++	CPostMessageCryptoProvider.prototype.isLocalFile = function() { return false; };
++	CPostMessageCryptoProvider.prototype.isBlockchainSupport = function() { return false; };
++	CPostMessageCryptoProvider.prototype.getSaveFormats = function() { return this.info["saveFormats"]; };
++
++	// --- co-editing changes ------------------------------------------------------------------------------
++	CPostMessageCryptoProvider.prototype.sendToEncryption = function(obj)
++	{
++		this.notify("encryption", obj);
++	};
++
++	// --- open --------------------------------------------------------------------------------------------
++	CPostMessageCryptoProvider.prototype.openFileCrypt = function(title, url, callback)
++	{
++		var t = this;
++		this.request("openFile", {"title": title, "url": url}, function(err, res) {
++			if (err || !res || !res["stream"])
++			{
++				t.fatal("openFile: " + err);
++				callback(null);
++				return;
++			}
++			var urls = {};
++			var media = res["media"] || {};
++			for (var name in media)
++			{
++				var blobUrl = URL.createObjectURL(new Blob([media[name]]));
++				t.mediaUrls[name] = blobUrl;
++				urls[AscCommon.g_oDocumentUrls.mediaPrefix + name] = blobUrl;
++			}
++			AscCommon.g_oDocumentUrls.addUrls(urls);
++			callback(new Uint8Array(res["stream"]));
++		});
++	};
++
++	// --- save --------------------------------------------------------------------------------------------
++	CPostMessageCryptoProvider.prototype.saveFile = function()
++	{
++		var api = getApi();
++		if (!api || this.saving)
++			return;
++		this.saving = true;
++		api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
++
++		var t = this;
++		var end = function(ok)
++		{
++			t.saving = false;
++			api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
++			if (!ok)
++				api.sendEvent("asc_onError", Asc.c_oAscError.ID.ConvertationSaveError, Asc.c_oAscError.Level.NoCritical);
++			t.notify("saved", {"ok": ok});
++		};
++
++		// getFileAsFromChanges() -> { header: "DOCY;v10;<size>;", data: <base64 of the binary> } (asc_nativeGetFile3).
++		// With noBase64 the writer already puts "DOCY;v10;0;" at the start of the binary (WriteToMemory), which is
++		// exactly the Editor.bin x2t expects. Adding file.header in front of it makes x2t output an empty document.
++		var file = api.getFileAsFromChanges();
++		var raw = (typeof file.data === "string") ? window.atob(file.data) : null;
++		var hasHeader = raw !== null ? (0 === raw.indexOf(AscCommon.c_oSerFormat.Signature + ";")) : false;
++		var header = hasHeader ? "" : file.header.replace(/;\d+;$/, ";0;");
++		var dataLen = raw !== null ? raw.length : file.data.length;
++		var bin = new Uint8Array(header.length + dataLen);
++		for (var i = 0; i < header.length; i++)
++			bin[i] = header.charCodeAt(i);
++		if (raw !== null)
++		{
++			for (var j = 0; j < dataLen; j++)
++				bin[header.length + j] = raw.charCodeAt(j);
++		}
++		else
++		{
++			bin.set(file.data, header.length);
++		}
++
++		this.request("buildFile", {"bin": bin.buffer, "media": Object.keys(AscCommon.g_oDocumentUrls.getUrls())}, function(err, res) {
++			if (err || !res || !res["file"])
++			{
++				end(false);
++				return;
++			}
++			AscCommon.sendSaveFile(api.documentId, api.documentUserId, "output." + (res["ext"] || "docx"),
++				api.asc_getSessionToken(), api.documentShardKey, api.documentWopiSrc, api.documentUserSessionId,
++				new Uint8Array(res["file"]),
++				function() { end(false); },
++				function() { end(true); });
++		});
++	};
++	CPostMessageCryptoProvider.prototype.buildCryptedStart = function() { this.saveFile(); };
++	CPostMessageCryptoProvider.prototype.buildCryptedEnd = function(ok) {};
++	CPostMessageCryptoProvider.prototype.onUpdateFileAfterBuild = function() {};
++
++	// --- export ------------------------------------------------------------------------------------------
++	// Returning true keeps sdkjs from sending the document to the Document Server for conversion.
++	CPostMessageCryptoProvider.prototype.cryptoDownloadAs = function(data, fileType, paramXml)
++	{
++		var buf = (data instanceof Uint8Array) ? data.slice().buffer : data;
++		this.notify("downloadAs", {"data": buf, "fileType": fileType, "paramXml": paramXml});
++		return true;
++	};
++
++	// --- images ------------------------------------------------------------------------------------------
++	// Not supported yet: inserting a local image in encrypted mode is refused rather than uploaded in clear.
++	CPostMessageCryptoProvider.prototype.openFilenameDialog = function(filter, multi, callback) { this.fatal("images: not supported"); };
++	CPostMessageCryptoProvider.prototype.downloadFiles = function(urls, opts, callback) { this.fatal("images: not supported"); };
++	CPostMessageCryptoProvider.prototype.getImageBase64 = function() { return ""; };
++	CPostMessageCryptoProvider.prototype.getImageFormat = function() { return ""; };
++	CPostMessageCryptoProvider.prototype.removeFile = function() {};
++	CPostMessageCryptoProvider.prototype.preloadCryptoImage = function() {};
++	CPostMessageCryptoProvider.prototype.getCryptoImageBase = function() { return ""; };
++	CPostMessageCryptoProvider.prototype.resaveFile = function(src, data) { return null; };
++
++	// --- misc --------------------------------------------------------------------------------------------
++	CPostMessageCryptoProvider.prototype.execCommand = function(command, param) { this.notify("execCommand", {"command": command, "param": param}); };
++	CPostMessageCryptoProvider.prototype.sendSystemMessage = function(obj) { this.notify("systemMessage", obj); };
++	CPostMessageCryptoProvider.prototype.setAdvancedOptions = function() {};
++	CPostMessageCryptoProvider.prototype.nativeViewerOpen = function() {};
++	CPostMessageCryptoProvider.prototype.getOpenedFile = function() { return null; };
++
++	AscCommon.createCryptoProvider = function(info)
++	{
++		if (!info || !info["hostOrigin"] || window.parent === window)
++			return;
++		AscCommon.CryptoProvider = new CPostMessageCryptoProvider(info);
++	};
++	AscCommon["createCryptoProvider"] = AscCommon.createCryptoProvider;
++	AscCommon.CPostMessageCryptoProvider = CPostMessageCryptoProvider;
++})(window);
+diff --git a/configs/word.json b/configs/word.json
+index 503eaf3b..729627ff 100644
+--- a/configs/word.json
++++ b/configs/word.json
+@@ -33,6 +33,7 @@
+ 			"common/macro-recorder.js",
+ 			"common/apiBase.js",
+ 			"common/apiBase_plugins.js",
++			"common/cryptoBridge.js",
+ 			"word/apiCommon.js",
+ 			"word/api.js",
+ 			"word/api_plugins.js",

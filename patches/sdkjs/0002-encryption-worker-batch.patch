@@ -1,0 +1,62 @@
+diff --git a/common/editorscommon.js b/common/editorscommon.js
+index 68a0c508..d205ba1d 100644
+--- a/common/editorscommon.js
++++ b/common/editorscommon.js
+@@ -12536,7 +12536,7 @@
+             this.nextChangesTimeoutId = setTimeout(function() {
+ 				AscCommon.EncryptionWorker.sendChanges(undefined, undefined);
+                 this.nextChangesTimeoutId = -1;
+-			}, 10);
++			}, 0); // DIV: was 10 ms between two crypto round trips
+ 		};
+ 
+         this.sendChanges = function(sender, data, type, options)
+@@ -12593,7 +12593,24 @@
+                 if (this.arrData[0].options && this.arrData[0].options.isImageDecrypt)
+                     AscCommon.CryptoProvider.sendToEncryption({ "type" : "decryptData", "data" : this.arrData[0].data });
+                 else
+-                    AscCommon.CryptoProvider.sendToEncryption({ "type" : "decryptData", "data" : this.arrData[0].data["changes"] });
++				{
++					// DIV: batch every consecutive pending change-decryption at the head of the queue into ONE
++					// round trip to the crypto provider (one message per remote save otherwise caps throughput
++					// with many co-authors). receiveChanges splits the result back, in order.
++					var _batch = [];
++					var _all = [];
++					for (var _i = 0; _i < this.arrData.length; _i++)
++					{
++						var _it = this.arrData[_i];
++						if (AscCommon.EncryptionMessageType.Decrypt != _it.type || (_it.options && _it.options.isImageDecrypt))
++							break;
++						_batch.push(_it.data["changes"].length);
++						for (var _j = 0; _j < _it.data["changes"].length; _j++)
++							_all.push(_it.data["changes"][_j]);
++					}
++					this.arrData[0].batch = _batch;
++                    AscCommon.CryptoProvider.sendToEncryption({ "type" : "decryptData", "data" : _all });
++				}
+             }
+         };
+ 
+@@ -12635,6 +12652,22 @@
+ 			}
+ 
+         	var obj = this.arrData[0];
++        	if (obj.batch && obj.batch.length > 1 && AscCommon.EncryptionMessageType.Decrypt == obj.type)
++			{
++				// DIV: batched decryption (see sendChanges): hand each remote save its own slice, in order.
++				var _items = this.arrData.splice(0, obj.batch.length);
++				var _off = 0;
++				this.isExistDecryptedChanges = true;
++				for (var _k = 0; _k < _items.length; _k++)
++				{
++					var _n = obj.batch[_k];
++					_items[_k].data["changes"] = data.slice(_off, _off + _n);
++					_off += _n;
++					_items[_k].sender._onSaveChanges(_items[_k].data, true);
++				}
++				this.nextChanges();
++				return;
++			}
+         	this.arrData.splice(0, 1);
+ 
+             if (AscCommon.EncryptionMessageType.Encrypt == obj.type)

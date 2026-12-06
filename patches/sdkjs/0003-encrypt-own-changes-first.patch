@@ -1,0 +1,60 @@
+--- a/common/editorscommon.js
++++ b/common/editorscommon.js
+@@ -12405,6 +12405,7 @@
+     	this._init = false;
+ 
+         this.arrData = [];
++        this.divInFlight = 0; // DIV: number of arrData items covered by the crypto request in flight
+         this.arrImages = [];
+ 
+         this.handleChangesCallback = null;
+@@ -12560,7 +12561,24 @@
+             }
+ 
+             if (undefined !== type)
+-                this.arrData.push({ sender: sender, type: type, data: data, options: options });
++			{
++				var _item = { sender: sender, type: type, data: data, options: options };
++				if (AscCommon.EncryptionMessageType.Encrypt == type && !(options && options.isImageCrypt))
++				{
++					// DIV: our own changes are encrypted while we hold the document save lock, so they must not wait
++					// behind remote decryptions (and their application) queued since. Insert right after the request
++					// in flight, if any (a decryption batch covers divInFlight items), and after any own encryption
++					// already waiting there, so own saves keep their order. Remote changes are applied afterwards, as when they
++					// arrive after our save: the content of our save is already fixed when the lock is granted.
++					var _pos = this.divInFlight;
++					while (_pos < this.arrData.length && AscCommon.EncryptionMessageType.Encrypt == this.arrData[_pos].type
++						&& !(this.arrData[_pos].options && this.arrData[_pos].options.isImageCrypt))
++						_pos++;
++					this.arrData.splice(_pos, 0, _item);
++				}
++				else
++					this.arrData.push(_item);
++			}
+ 
+             if (this.arrData.length == 0)
+                 return;
+@@ -12579,6 +12597,7 @@
+ 				this.nextChangesTimeoutId = -1;
+ 			}
+ 
++            this.divInFlight = 1;
+             if (AscCommon.EncryptionMessageType.Encrypt == this.arrData[0].type)
+             {
+             	//console.log("encrypt: " + data["changes"]);
+@@ -12609,6 +12628,7 @@
+ 							_all.push(_it.data["changes"][_j]);
+ 					}
+ 					this.arrData[0].batch = _batch;
++					this.divInFlight = _batch.length;
+                     AscCommon.CryptoProvider.sendToEncryption({ "type" : "decryptData", "data" : _all });
+ 				}
+             }
+@@ -12651,6 +12671,7 @@
+ 				return;
+ 			}
+ 
++        	this.divInFlight = 0;
+         	var obj = this.arrData[0];
+         	if (obj.batch && obj.batch.length > 1 && AscCommon.EncryptionMessageType.Decrypt == obj.type)
+ 			{
