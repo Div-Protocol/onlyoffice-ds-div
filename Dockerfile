@@ -4,8 +4,13 @@
 #
 # Étape 1 : sdkjs au tag v10.0.0.1 (commit vérifié), patchs de patches/sdkjs, build.py --product word,
 #           minification terser (noms de propriétés conservés), précompression gzip.
-# Étape 2 : image officielle épinglée par digest ; on remplace uniquement sdkjs/word/sdk-all{,-min}.js,
-#           on ajoute la config DIV et l'entrypoint (purge du cache), on pré-génère polices et caches JS.
+# Étape 2 : server au tag v10.0.0.169 (commit vérifié), patchs de patches/server, docservice recompilé avec pkg
+#           (Node 20, comme le binaire officiel). L'image officielle 10.0.0.1 est le build 10.0.0-169
+#           (paquet onlyoffice-documentserver) : le tag git v10.0.0.1 du server est plus ancien et ne lit pas
+#           sa config (aiSettings.proxy manquant au démarrage).
+# Étape 3 : image officielle épinglée par digest ; on remplace uniquement sdkjs/word/sdk-all{,-min}.js et
+#           server/DocService/docservice, on ajoute la config DIV et l'entrypoint (purge du cache), on
+#           pré-génère polices et caches JS.
 #
 # Licence : AGPL-3.0 (voir LICENSE). Les sources des modifications sont les patchs de ce dépôt.
 
@@ -39,13 +44,49 @@ RUN mkdir -p /build/out \
  && grep -q 'AscCommon.createCryptoProvider=function' /build/out/sdk-all-min.js \
  && ls -la /build/out
 
+FROM node:20-bookworm-slim AS docservice
+ARG SERVER_TAG=v10.0.0.169
+ARG SERVER_COMMIT=f9a8df6e7c9aa388c0d525965923c803f4cbc071
+# pkg 6.19 récupère un Node 20 précompilé (pkg-fetch 3.5) ; à partir de 6.20, pkg-fetch 3.6 n'en publie plus pour Node 20.
+ARG PKG_VERSION=6.19.0
+# Version et build annoncés par docservice : build_tools les écrit au build. web-apps compare la version à la
+# sienne et demande de recharger la page si elles diffèrent.
+ARG OO_BUILD_VERSION=10.0.0
+ARG OO_BUILD_NUMBER=169
+ARG OO_BUILD_DATE=10/8/2026
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN git clone --quiet --depth 1 --branch "${SERVER_TAG}" https://github.com/ONLYOFFICE/server.git server \
+ && test "$(git -C server rev-parse HEAD)" = "${SERVER_COMMIT}" \
+ || { echo "server ${SERVER_TAG} ne pointe pas sur ${SERVER_COMMIT}" >&2; exit 1; }
+COPY patches/server/ /build/patches/
+RUN cd server \
+ && for p in /build/patches/*.patch; do git apply --whitespace=nowarn "$p" && echo "patch: $(basename "$p")"; done \
+ && sed -i -e "s|^const buildVersion = '[^']*';|const buildVersion = '${OO_BUILD_VERSION}';|" \
+           -e "s|^const buildNumber = [0-9]*;|const buildNumber = ${OO_BUILD_NUMBER};|" Common/sources/commondefines.js \
+ && sed -i "s|^const buildDate = '[^']*';|const buildDate = '${OO_BUILD_DATE}';|" Common/sources/license.js \
+ && grep -q "buildVersion = '${OO_BUILD_VERSION}'" Common/sources/commondefines.js \
+ && grep -q "buildNumber = ${OO_BUILD_NUMBER};" Common/sources/commondefines.js \
+ && grep -q "buildDate = '${OO_BUILD_DATE}'" Common/sources/license.js \
+ && npm ci --prefix Common --omit=dev --no-audit --no-fund \
+ && npm ci --prefix DocService --omit=dev --no-audit --no-fund \
+ && npm ci --prefix FileConverter --omit=dev --no-audit --no-fund \
+ && cd DocService \
+ && npx --yes "@yao-pkg/pkg@${PKG_VERSION}" . -t node20-linux-x64 --options max_old_space_size=4096 -o /build/out/docservice \
+ && test -x /build/out/docservice
+
 FROM ${OO_IMAGE}
 ARG SDKJS_TAG=v10.0.0.1
 ARG SDKJS_COMMIT=e2ab5f1641be8139cecc97de890f4d78e0c004fb
+ARG SERVER_TAG=v10.0.0.169
+ARG SERVER_COMMIT=f9a8df6e7c9aa388c0d525965923c803f4cbc071
 ARG DIV_REVISION=dev
 ARG WORD_DIR=/var/www/onlyoffice/documentserver/sdkjs/word
 
 COPY --from=sdkjs /build/out/ ${WORD_DIR}/
+COPY --from=docservice --chown=ds:ds --chmod=555 /build/out/docservice /var/www/onlyoffice/documentserver/server/DocService/docservice
 COPY --chmod=755 rootfs/opt/div/entrypoint.sh /opt/div/entrypoint.sh
 COPY --chmod=644 rootfs/etc/onlyoffice/documentserver/local-production-linux.json /etc/onlyoffice/documentserver/local-production-linux.json
 
@@ -55,7 +96,7 @@ RUN rm -f ${WORD_DIR}/sdk-all.cache \
  && documentserver-generate-allfonts.sh true \
  && chown -R ds:ds ${WORD_DIR} \
  && chmod 444 ${WORD_DIR}/sdk-all-min.js* ${WORD_DIR}/sdk-all.js* \
- && printf 'sdkjs %s (%s) + patchs DIV %s\n' "${SDKJS_TAG}" "${SDKJS_COMMIT}" "${DIV_REVISION}" > /opt/div/VERSION
+ && printf 'sdkjs %s (%s), server %s (%s) + patchs DIV %s\n' "${SDKJS_TAG}" "${SDKJS_COMMIT}" "${SERVER_TAG}" "${SERVER_COMMIT}" "${DIV_REVISION}" > /opt/div/VERSION
 
 # Polices déjà générées. Si des polices sont montées dans /usr/share/fonts/truetype/custom, passer GENERATE_FONTS=true.
 ENV GENERATE_FONTS=false \

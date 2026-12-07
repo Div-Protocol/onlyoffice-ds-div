@@ -1,0 +1,37 @@
+diff --git a/DocService/sources/DocsCoServer.js b/DocService/sources/DocsCoServer.js
+index dbdf777..fd3b181 100644
+--- a/DocService/sources/DocsCoServer.js
++++ b/DocService/sources/DocsCoServer.js
+@@ -4367,7 +4367,16 @@ exports.install = function (server, app, callbackFunction) {
+             // To finalize form or refresh file in live view
+             participants = getParticipants(data.docId);
+             _.each(participants, participant => {
+-              sendData(ctx, participant, {type: 'updateVersion', success: data.success});
++              if (participant.encrypted && data.success) {
++                // DIV: after an encrypted save the session behind this key is over. sdkjs does not act on the
++                // updateVersion message outside forms, it refreshes the file on an UPDATE_VERSION_CODE disconnect
++                // (asc_onRequestRefreshFile): without it the co-editors keep writing to the closed session and their
++                // next save overwrites the newer file.
++                sendDataDisconnectReason(ctx, participant, constants.UPDATE_VERSION_CODE, constants.UPDATE_VERSION);
++                participant.disconnect(true);
++              } else {
++                sendData(ctx, participant, {type: 'updateVersion', success: data.success});
++              }
+             });
+             break;
+           default:
+diff --git a/DocService/sources/canvasservice.js b/DocService/sources/canvasservice.js
+index 3b2c0fe..7825337 100644
+--- a/DocService/sources/canvasservice.js
++++ b/DocService/sources/canvasservice.js
+@@ -1181,7 +1181,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted) {
+   let isSfcmSuccess = false;
+   let isSfcSuccess = false;
+   let needRetry = false;
+-  let needUpdateVersionEvent = !isSfcm && !isEncrypted;
++  // DIV: an encrypted save also ends the session (its changes are deleted, the integrator moves the document key),
++  // so the co-editors are told as well: see the updateVersion case of DocsCoServer.
++  let needUpdateVersionEvent = !isSfcm;
+   // a recovery result never reaches the integrator: it is handled whole by the silent branch
+   if (!isSfcm && !isEncrypted && true === cmd.getSaveToForgotten()) {
+     return yield handleSaveToForgottenResult(ctx, cmd);

@@ -15,6 +15,7 @@ Ce dépôt ne contient que du code sous AGPL-3.0 (patchs de sdkjs, build, config
 | `patches/sdkjs/0001-crypto-bridge.patch` | `common/cryptoBridge.js` : implémente `AscCommon.createCryptoProvider` / `CryptoProvider` par `postMessage` vers `hostOrigin` |
 | `patches/sdkjs/0002-encryption-worker-batch.patch` | déchiffrements groupés dans l'`EncryptionWorker` (tient 50 rédacteurs) |
 | `patches/sdkjs/0003-encrypt-own-changes-first.patch` | nos chiffrements passent avant les déchiffrements en attente |
+| `patches/server/0001-encrypted-save-refreshes-co-editors.patch` | après une sauvegarde chiffrée, le DS déconnecte les éditeurs chiffrés avec le code « update version » : ils rouvrent sur la nouvelle clé au lieu d'écrire dans la session close |
 | `Dockerfile` | sdkjs v10.0.0.1 (commit vérifié) + patchs, build, minification terser, image officielle épinglée par digest |
 | `rootfs/` | entrypoint (purge du cache, `JWT_SECRET` obligatoire), `local-production-linux.json` |
 | `test/smoke.sh` | test de fumée de l'image |
@@ -23,6 +24,13 @@ Ce dépôt ne contient que du code sous AGPL-3.0 (patchs de sdkjs, build, config
 ## Ce que l'image change par rapport à l'officielle
 
 - `sdkjs/word/sdk-all-min.js` et `sdk-all.js` (+ `.gz`) remplacés par notre build. Seul Word est patché ; cell, slide et visio sont ceux de l'image.
+- `server/DocService/docservice` recompilé (pkg, Node 20) depuis server `v10.0.0.169` : l'image officielle 10.0.0.1 est le
+  build 10.0.0-169, pas le tag git `v10.0.0.1`, plus ancien, dont la config ne correspond pas. Version et build annoncés
+  (10.0.0, 169) sont réécrits comme le fait build_tools, sinon web-apps demande de recharger la page.
+- Sauvegarde chiffrée en co-édition : sans le patch server, le DS clôt la session (changements effacés, nouvelle clé côté
+  intégrateur) sans prévenir les autres éditeurs, qui continuent sur l'ancienne clé ; leur sauvegarde suivante écrase le
+  fichier plus récent. Avec le patch, ils sont déconnectés avec le code 4008 et sdkjs déclenche `onRequestRefreshFile`.
+  Ce qu'un éditeur tape entre la sauvegarde d'un autre et sa propre réouverture est perdu.
 - Polices, thèmes et caches JS (`x2t -create-js-cache`) générés au build : pas de redémarrage de docservice après le démarrage.
 - `GENERATE_FONTS=false`, `JWT_ENABLED=true`, `WOPI_ENABLED=false`, `DS_LOG_LEVEL=WARN` par défaut.
 - `autoAssembly` désactivé. Le DS ne saute la sauvegarde automatique que si un participant chiffré est **connecté** ; un minuteur
@@ -33,8 +41,8 @@ Ce dépôt ne contient que du code sous AGPL-3.0 (patchs de sdkjs, build, config
 ## Construire et tester
 
 ```sh
-docker build --build-arg DIV_REVISION=$(git rev-parse --short HEAD) -t onlyoffice-ds-div:10.0.0.1-div.1 .
-test/smoke.sh onlyoffice-ds-div:10.0.0.1-div.1
+docker build --build-arg DIV_REVISION=$(git rev-parse --short HEAD) -t onlyoffice-ds-div:10.0.0.1-div.2 .
+test/smoke.sh onlyoffice-ds-div:10.0.0.1-div.2
 ```
 
 Le build demande environ 3 Go de RAM (terser sur `sdk-all.js`).
