@@ -42,6 +42,7 @@ RUN mkdir -p /build/out \
       && gzip -9k "/build/out/$f"; \
     done \
  && grep -q 'AscCommon.createCryptoProvider=function' /build/out/sdk-all-min.js \
+ && chmod 444 /build/out/* \
  && ls -la /build/out
 
 FROM node:20-bookworm-slim AS docservice
@@ -85,17 +86,22 @@ ARG SERVER_COMMIT=f9a8df6e7c9aa388c0d525965923c803f4cbc071
 ARG DIV_REVISION=dev
 ARG WORD_DIR=/var/www/onlyoffice/documentserver/sdkjs/word
 
-COPY --from=sdkjs /build/out/ ${WORD_DIR}/
+# Propriétaire et droits posés à la copie : un chown/chmod dans une couche suivante recopierait les fichiers.
+COPY --from=sdkjs --chown=ds:ds /build/out/ ${WORD_DIR}/
 COPY --from=docservice --chown=ds:ds --chmod=555 /build/out/docservice /var/www/onlyoffice/documentserver/server/DocService/docservice
 COPY --chmod=755 rootfs/opt/div/entrypoint.sh /opt/div/entrypoint.sh
 COPY --chmod=644 rootfs/etc/onlyoffice/documentserver/local-production-linux.json /etc/onlyoffice/documentserver/local-production-linux.json
 
 # Polices, thèmes et caches JS (x2t -create-js-cache, donc avec notre sdkjs) générés au build :
 # le DS ne redémarre plus docservice une minute après le démarrage (piège n° 4 du journal Option A).
+# Le 2e argument (« conteneur K8s ») saute les chown -R du script officiel : ils recopiaient dans cette couche
+# tout sdkjs/ et server/FileConverter/bin (~320 Mo) pour un simple changement de propriétaire. On ne rend à ds
+# que ce que la génération a créé (fichiers neufs, donc déjà dans la couche).
 RUN rm -f ${WORD_DIR}/sdk-all.cache \
- && documentserver-generate-allfonts.sh true \
- && chown -R ds:ds ${WORD_DIR} \
- && chmod 444 ${WORD_DIR}/sdk-all-min.js* ${WORD_DIR}/sdk-all.js* \
+ && touch /tmp/div-gen-start \
+ && documentserver-generate-allfonts.sh true true \
+ && find /var/www/onlyoffice/documentserver -xdev -newer /tmp/div-gen-start ! -user ds -exec chown -h ds:ds {} + \
+ && rm -f /tmp/div-gen-start \
  && printf 'sdkjs %s (%s), server %s (%s) + patchs DIV %s\n' "${SDKJS_TAG}" "${SDKJS_COMMIT}" "${SERVER_TAG}" "${SERVER_COMMIT}" "${DIV_REVISION}" > /opt/div/VERSION
 
 # Polices déjà générées. Si des polices sont montées dans /usr/share/fonts/truetype/custom, passer GENERATE_FONTS=true.
