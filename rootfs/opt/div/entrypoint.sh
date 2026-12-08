@@ -32,8 +32,18 @@ elif [[ -e "${CACHE_DATA_DIR}" ]]; then
     exit 1
 fi
 
-if [[ "${JWT_ENABLED:-true}" == "true" && -z "${JWT_SECRET:-}" ]]; then
+# Sans JWT, n'importe qui rejoint une session et y injecte des changements : l'instance chiffrée l'impose.
+if [[ "${JWT_ENABLED:-true}" != "true" ]]; then
+    echo "DIV : JWT_ENABLED doit valoir true (reçu : ${JWT_ENABLED})" >&2
+    exit 1
+fi
+if [[ -z "${JWT_SECRET:-}" ]]; then
     echo "DIV : JWT_SECRET est obligatoire (le secret aléatoire de l'image casserait le backend)" >&2
+    exit 1
+fi
+# Le secret est inséré tel quel dans une expression json -e du script de l'image : pas de guillemet ni d'antislash.
+if (( ${#JWT_SECRET} < 32 )) || [[ ! "${JWT_SECRET}" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
+    echo "DIV : JWT_SECRET doit faire au moins 32 caractères parmi [A-Za-z0-9+/=._-] (openssl rand -hex 32)" >&2
     exit 1
 fi
 

@@ -1,0 +1,31 @@
+diff --git a/common/docscoapi.js b/common/docscoapi.js
+index 5603dce4..d762176f 100644
+--- a/common/docscoapi.js
++++ b/common/docscoapi.js
+@@ -1180,14 +1180,18 @@
+       }
+       return;
+     }
+-    if (!data["endSaveChanges"]) {
+-      this._saveChangesChunks.push(data["changes"]);
+-      return;
+-    } else if(this._saveChangesChunks.length > 0){
+-      this._saveChangesChunks.push(data["changes"]);
+-      var newChanges = [];
+-      data["changes"] = newChanges.concat.apply(newChanges, this._saveChangesChunks);
+-      this._saveChangesChunks = [];
++    // DIV: a decrypted save (useEncryption) was already reassembled before its decryption. Merging it again would
++    // swallow the first chunks of the next remote save, received while this one was being decrypted.
++    if (!useEncryption) {
++      if (!data["endSaveChanges"]) {
++        this._saveChangesChunks.push(data["changes"]);
++        return;
++      } else if(this._saveChangesChunks.length > 0){
++        this._saveChangesChunks.push(data["changes"]);
++        var newChanges = [];
++        data["changes"] = newChanges.concat.apply(newChanges, this._saveChangesChunks);
++        this._saveChangesChunks = [];
++      }
+     }
+ 
+     if (!useEncryption && AscCommon.EncryptionWorker && AscCommon.EncryptionWorker.isInit())

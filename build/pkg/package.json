@@ -1,0 +1,9 @@
+{
+  "name": "onlyoffice-ds-div-pkg",
+  "private": true,
+  "description": "pkg épinglé (package-lock.json) pour compiler docservice",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "@yao-pkg/pkg": "6.19.0"
+  }
+}

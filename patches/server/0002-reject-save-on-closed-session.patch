@@ -1,0 +1,20 @@
+diff --git a/DocService/sources/canvasservice.js b/DocService/sources/canvasservice.js
+index 7825337..83391ba 100644
+--- a/DocService/sources/canvasservice.js
++++ b/DocService/sources/canvasservice.js
+@@ -1844,6 +1844,15 @@ exports.saveFile = function (req, res) {
+         const actualForceSave = yield docsCoServer.editorData.getForceSave(ctx, docId);
+         setSaveFileForceSave(cmd, actualForceSave, forceSaveType, checkJwtRes.decoded.editorConfig.user);
+       }
++      // DIV: a final encrypted save closes the session behind this key (status UpdateVersion until the integrator
++      // moves the key). A save still arriving on that key comes from an editor that missed the close (build in
++      // flight, no reload): accepting it would overwrite the newer file with a stale one.
++      const taskRows = yield taskResult.select(ctx, docId);
++      if (taskRows.length > 0 && commonDefines.FileStatus.UpdateVersion === taskRows[0].status) {
++        ctx.logger.warn('Error saveFile: session already closed by a previous save');
++        res.sendStatus(409);
++        return;
++      }
+       cmd.setStatusInfo(constants.NO_ERROR);
+       yield* addRandomKeyTaskCmd(ctx, cmd);
+       cmd.setOutputPath(constants.OUTPUT_NAME + pathModule.extname(cmd.getOutputPath()));

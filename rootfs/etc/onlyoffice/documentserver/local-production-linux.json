@@ -12,5 +12,8 @@
   },
   "wopi": {
     "enable": false
+  },
+  "aiSettings": {
+    "enable": false
   }
 }

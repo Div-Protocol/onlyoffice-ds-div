@@ -13,6 +13,9 @@ trap cleanup EXIT
 # 1. Sans JWT_SECRET, l'entrypoint doit refuser de démarrer.
 if docker run --rm "$IMAGE" >/dev/null 2>&1; then fail "le conteneur démarre sans JWT_SECRET"; fi
 echo "ok   refus de démarrer sans JWT_SECRET"
+if docker run --rm -e JWT_SECRET="$SECRET" -e JWT_ENABLED=false "$IMAGE" >/dev/null 2>&1; then fail "le conteneur démarre avec JWT_ENABLED=false"; fi
+if docker run --rm -e JWT_SECRET=court "$IMAGE" >/dev/null 2>&1; then fail "le conteneur démarre avec un JWT_SECRET court"; fi
+echo "ok   refus de démarrer sans JWT ou avec un secret court"
 
 docker run -d --name "$NAME" -p "127.0.0.1:${PORT}:80" -e JWT_SECRET="$SECRET" "$IMAGE" >/dev/null
 
@@ -35,6 +38,7 @@ TAG=$(docker exec "$NAME" sh -c "sed -n 's/.*cache_tag \"\(.*\)\".*/\1/p' /etc/n
 URL="http://127.0.0.1:${PORT}/10.0.0-${TAG}/sdkjs/word/sdk-all-min.js"
 body=$(curl -fs "$URL") || fail "sdk-all-min.js introuvable ($URL)"
 grep -q 'AscCommon.createCryptoProvider=function' <<<"$body" || fail "sdk-all-min.js sans le pont crypto"
+grep -q 'encryptImage' <<<"$body" || fail "sdk-all-min.js sans les images chiffrées du pont"
 [ "${#body}" -lt 2600000 ] || fail "sdk-all-min.js non minifié (${#body} octets)"
 curl -fs -H 'Accept-Encoding: gzip' "$URL" | gunzip | grep -q 'AscCommon.createCryptoProvider=function' || fail "sdk-all-min.js.gz incohérent"
 echo "ok   sdkjs patché servi (${#body} octets)"
@@ -42,10 +46,17 @@ echo "ok   sdkjs patché servi (${#body} octets)"
 # 5. Configuration effective.
 check_json() { docker exec "$NAME" sh -c "cat /etc/onlyoffice/documentserver/local-production-linux.json" | grep -q "$1" || fail "config : $1 absent"; }
 check_json '"autoAssembly"'
-docker exec "$NAME" sh -c 'grep -q "\"enable\": false" /etc/onlyoffice/documentserver/local-production-linux.json' || fail "autoAssembly non désactivé"
+cfg() { docker exec "$NAME" python3 -c "import json;c=json.load(open('/etc/onlyoffice/documentserver/local-production-linux.json'));print(json.dumps($1))"; }
+[ "$(cfg "c['services']['CoAuthoring']['autoAssembly']['enable']")" = false ] || fail "autoAssembly non désactivé"
+[ "$(cfg "c['aiSettings']['enable']")" = false ] || fail "aiSettings non désactivé"
 docker exec "$NAME" sh -c "grep -q '\"browser\": true' /etc/onlyoffice/documentserver/local.json" || fail "JWT non activé dans local.json"
 docker exec "$NAME" sh -c "grep -q '$SECRET' /etc/onlyoffice/documentserver/local.json" || fail "JWT_SECRET non appliqué"
-echo "ok   config : autoAssembly désactivé, JWT activé avec le secret fourni"
+echo "ok   config : autoAssembly et IA désactivés, JWT activé avec le secret fourni"
+
+# 5 bis. Pas de plugins : ni marketplace, ni gestionnaire au démarrage.
+docker exec "$NAME" sh -c '! test -e /var/www/onlyoffice/documentserver/sdkjs-plugins/marketplace' || fail "marketplace présente"
+docker exec "$NAME" sh -c 'test "$(cat /var/www/onlyoffice/documentserver/sdkjs-plugins/plugin-list-default.json)" = "[]"' || fail "liste de plugins non vide"
+echo "ok   aucun plugin"
 
 # 6. Sans jeton, le DS refuse une commande (JWT appliqué côté serveur).
 r=$(curl -s -X POST -H 'Content-Type: application/json' -d '{"c":"version"}' "http://127.0.0.1:${PORT}/coauthoring/CommandService.ashx")

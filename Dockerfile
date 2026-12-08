@@ -15,7 +15,9 @@
 # Licence : AGPL-3.0 (voir LICENSE). Les sources des modifications sont les patchs de ce dépôt.
 
 ARG OO_IMAGE=onlyoffice/documentserver:10.0.0.1@sha256:ca17889f10b11141cc6441836aebdd2835cf3e1b49681b2fd6e155c94b7850b3
-ARG NODE_IMAGE=node:22-bookworm-slim
+# Images Node épinglées par digest : elles produisent le JS servi aux navigateurs et le binaire docservice.
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+ARG NODE20_IMAGE=node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
 
 FROM ${NODE_IMAGE} AS sdkjs
 ARG SDKJS_TAG=v10.0.0.1
@@ -45,11 +47,11 @@ RUN mkdir -p /build/out \
  && chmod 444 /build/out/* \
  && ls -la /build/out
 
-FROM node:20-bookworm-slim AS docservice
+FROM ${NODE20_IMAGE} AS docservice
 ARG SERVER_TAG=v10.0.0.169
 ARG SERVER_COMMIT=f9a8df6e7c9aa388c0d525965923c803f4cbc071
 # pkg 6.19 récupère un Node 20 précompilé (pkg-fetch 3.5) ; à partir de 6.20, pkg-fetch 3.6 n'en publie plus pour Node 20.
-ARG PKG_VERSION=6.19.0
+# Version et dépendances figées par build/pkg/package-lock.json.
 # Version et build annoncés par docservice : build_tools les écrit au build. web-apps compare la version à la
 # sienne et demande de recharger la page si elles diffèrent.
 ARG OO_BUILD_VERSION=10.0.0
@@ -59,6 +61,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
+COPY build/pkg/package.json build/pkg/package-lock.json /build/pkg/
+RUN cd /build/pkg && npm ci --no-audit --no-fund --ignore-scripts
 RUN git clone --quiet --depth 1 --branch "${SERVER_TAG}" https://github.com/ONLYOFFICE/server.git server \
  && test "$(git -C server rev-parse HEAD)" = "${SERVER_COMMIT}" \
  || { echo "server ${SERVER_TAG} ne pointe pas sur ${SERVER_COMMIT}" >&2; exit 1; }
@@ -75,7 +79,7 @@ RUN cd server \
  && npm ci --prefix DocService --omit=dev --no-audit --no-fund \
  && npm ci --prefix FileConverter --omit=dev --no-audit --no-fund \
  && cd DocService \
- && npx --yes "@yao-pkg/pkg@${PKG_VERSION}" . -t node20-linux-x64 --options max_old_space_size=4096 -o /build/out/docservice \
+ && /build/pkg/node_modules/.bin/pkg . -t node20-linux-x64 --options max_old_space_size=4096 -o /build/out/docservice \
  && test -x /build/out/docservice
 
 FROM ${OO_IMAGE}
@@ -97,7 +101,12 @@ COPY --chmod=644 rootfs/etc/onlyoffice/documentserver/local-production-linux.jso
 # Le 2e argument (« conteneur K8s ») saute les chown -R du script officiel : ils recopiaient dans cette couche
 # tout sdkjs/ et server/FileConverter/bin (~320 Mo) pour un simple changement de propriétaire. On ne rend à ds
 # que ce que la génération a créé (fichiers neufs, donc déjà dans la couche).
+# Plugins : la marketplace installe du code tiers qui lit le document en clair, et le gestionnaire de plugins
+# (PLUGINS_ENABLED) télécharge au démarrage des plugins non épinglés (traducteur, Zotero…). Aucun en mode chiffré.
 RUN rm -f ${WORD_DIR}/sdk-all.cache \
+ && rm -rf /var/www/onlyoffice/documentserver/sdkjs-plugins/marketplace \
+ && echo '[]' > /var/www/onlyoffice/documentserver/sdkjs-plugins/plugin-list-default.json \
+ && rm -f /var/www/onlyoffice/documentserver/sdkjs-plugins/plugin-list-default.json.gz \
  && touch /tmp/div-gen-start \
  && documentserver-generate-allfonts.sh true true \
  && find /var/www/onlyoffice/documentserver -xdev -newer /tmp/div-gen-start ! -user ds -exec chown -h ds:ds {} + \
@@ -106,6 +115,7 @@ RUN rm -f ${WORD_DIR}/sdk-all.cache \
 
 # Polices déjà générées. Si des polices sont montées dans /usr/share/fonts/truetype/custom, passer GENERATE_FONTS=true.
 ENV GENERATE_FONTS=false \
+    PLUGINS_ENABLED=false \
     WOPI_ENABLED=false \
     JWT_ENABLED=true \
     DS_LOG_LEVEL=WARN

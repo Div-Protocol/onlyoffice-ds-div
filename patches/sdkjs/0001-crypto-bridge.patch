@@ -1,9 +1,9 @@
 diff --git a/common/cryptoBridge.js b/common/cryptoBridge.js
 new file mode 100644
-index 00000000..efc43519
+index 00000000..1cac5b55
 --- /dev/null
 +++ b/common/cryptoBridge.js
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,1160 @@
 +/*
 + * (c) Copyright Ascensio System SIA 2010-2026
 + *
@@ -27,7 +27,9 @@ index 00000000..efc43519
 + * the Document Server only ever relays and stores ciphertext.
 + *
 + * Activation: editorConfig.encryptionKeys = { "cryptoMode": 1, "hostOrigin": "https://drive.example" }.
-+ * Without "hostOrigin" the provider is not created (the editor stays in plain mode).
++ * Without encryptionKeys the editor stays in plain mode. With encryptionKeys, any problem (invalid hostOrigin
++ * or cryptoMode, editor not in an iframe) is a critical error: never plain mode. refreshFile (after a save, the
++ * co-editors reopen on the new key) replaces the provider and resets the EncryptionWorker queue.
 + *
 + * Protocol (all messages are plain objects carrying "ooCryptoBridge": 1):
 + *   editor -> host   { id, method, args }            request; the host answers with the same id
@@ -35,36 +37,256 @@ index 00000000..efc43519
 + *   host   -> editor { event, args }                  host-initiated message
 + * Requests: "init" {info, documentId, userId}, "encryption" <obj> (no answer: the host replies with the
 + *   "onEncryption" event), "openFile" {title, url} -> {stream: ArrayBuffer, media: {name: ArrayBuffer}},
-+ *   "buildFile" {bin: ArrayBuffer, media: [names]} -> {file: ArrayBuffer, ext}, "downloadAs" {data, fileType},
-+ *   "saved" {ok}, "execCommand" {command, param}, "systemMessage" <obj>.
++ *   "buildFile" {bin: ArrayBuffer, media: {name: ArrayBuffer}} -> {file: ArrayBuffer, ext},
++ *   "encryptImage" {data: ArrayBuffer} -> {data: ArrayBuffer}, "decryptImage" {data: ArrayBuffer} -> {data: ArrayBuffer},
++ *   "downloadAs" {data, fileType}, "saved" {ok}, "execCommand" {command, param}, "systemMessage" <obj>.
 + * Events: "onEncryption" <obj> (forwarded to api.pluginMethod_OnEncryption), "save" (build, encrypt and
 + *   send the file to the Document Server through POST /savefile).
 + * Until the host answers "init", encryption requests are queued, never sent in clear.
++ * One encryption request is in flight at a time (EncryptionWorker): its answer must have the same type and,
++ * when successful, as many items as sent; encrypted items must carry the "ENCRYPTED;" header.
++ *
++ * Images. Editor.bin does not contain the images: it names them ("image1.png", "<hash>.png") and x2t reads
++ * them from media/<name>. The bridge keeps the clear bytes of every image of the document by that name and
++ * sends them all with "buildFile" (media: the names have no "media/" prefix).
++ *   - Opened with the document: the host extracts them ("openFile" media), shown from blob: URLs.
++ *   - Inserted here (file dialog, drag and drop, pasted data: URL): the bytes are encrypted by the host
++ *     ("encryptImage") and POSTed to /upload as the text "ENCRYPTED;<fmt>;<base64 of iv || ciphertext>" (the
++ *     Desktop format; the Document Server names the file media/<hash>.<fmt> and stores the body as is). The
++ *     editor shows a blob: URL of the clear bytes; the co-editing change carries the usual name <hash>.<fmt>.
++ *   - Inserted by a co-editor: the editor resolves <hash>.<fmt> to a Document Server URL ("pathurls"); the
++ *     image loader hook below downloads the stored body, has the host decrypt it ("decryptImage") and shows a
++ *     blob: URL. sdkjs ships a Desktop-only path for this (EncryptionWorker.isCryptoImages, gated by
++ *     isPasswordCryptoPresent): it goes through native file dialogs and the change-encryption queue, so it is
++ *     left off and the bridge hooks UploadImageFiles, sendImgUrls and the image loader instead.
++ * Formats: png, jpg, gif, bmp and svg are kept; any other format the browser can decode (webp, avif...) is
++ * converted to png first, like the Document Server does for plain uploads. EXIF orientation is not applied.
++ *
++ * In encrypted mode the bridge also refuses everything that would hand document content to the Document
++ * Server in clear: images inserted by URL or pasted as HTML with remote images ("imgurls": the Document Server
++ * would download them itself), server-side conversions (download, print, mail merge) and chat messages.
 + */
 +(function(window, undefined)
 +{
 +	var BRIDGE_KEY = "ooCryptoBridge";
 +	var HEADER = "ENCRYPTED;";
++	var INIT_TIMEOUT = 30000;
++	var FILE_TIMEOUT = 180000;
++	var SAVE_IDLE_TIMEOUT = 15000;
++	var IMAGE_TIMEOUT = 60000;
++	var UPLOAD_URL = "../../../../upload"; // sUploadServiceLocalUrl of editorscommon.js
++	var IMAGE_MIME = {
++		"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "bmp": "image/bmp",
++		"svg": "image/svg+xml", "webp": "image/webp", "tif": "image/tiff", "tiff": "image/tiff"
++	};
++
++	var activeProvider = null;
 +
 +	function getApi()
 +	{
 +		return window["Asc"]["editor"] ? window["Asc"]["editor"] : window.editor;
 +	}
 +
-+	function CPostMessageCryptoProvider(info)
++	function isActive()
++	{
++		return !!activeProvider && AscCommon.CryptoProvider === activeProvider;
++	}
++
++	function normalizeOrigin(value)
++	{
++		if (typeof value !== "string" || !value)
++			return null;
++		try
++		{
++			var u = new URL(value);
++			var local = ("localhost" === u.hostname || "127.0.0.1" === u.hostname);
++			if ("https:" !== u.protocol && !("http:" === u.protocol && local))
++				return null;
++			return u.origin;
++		}
++		catch (e)
++		{
++			return null;
++		}
++	}
++
++	// --- image helpers -----------------------------------------------------------------------------------
++	function bytesToBinaryString(u8)
++	{
++		var s = "";
++		for (var i = 0; i < u8.length; i += 0x8000)
++			s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
++		return s;
++	}
++	function binaryStringToBytes(s)
++	{
++		var u8 = new Uint8Array(s.length);
++		for (var i = 0; i < s.length; i++)
++			u8[i] = s.charCodeAt(i);
++		return u8;
++	}
++	function getExt(name)
++	{
++		var i = name.lastIndexOf(".");
++		return i < 0 ? "" : name.substring(i + 1).toLowerCase();
++	}
++	// An image name as x2t looks it up in media/ next to Editor.bin, and as the host accepts it.
++	function isMediaName(name)
++	{
++		return typeof name === "string" && name.length > 0 && name.length <= 255 && !/[\/\\\x00-\x1f\x7f]/.test(name)
++			&& -1 === name.indexOf("..");
++	}
++	// "media/<name>" (a key of g_oDocumentUrls) -> "<name>", or null.
++	function mediaNameFromKey(key)
++	{
++		var prefix = AscCommon.g_oDocumentUrls.mediaPrefix;
++		if (typeof key !== "string" || 0 !== key.indexOf(prefix))
++			return null;
++		var name = key.substring(prefix.length);
++		return isMediaName(name) ? name : null;
++	}
++	function createImageUrl(data, name)
++	{
++		// The type matters for svg: an <img> does not render image/svg+xml from an untyped blob.
++		return URL.createObjectURL(new Blob([data], {"type": IMAGE_MIME[getExt(name)] || ""}));
++	}
++	function readBlob(blob, callback)
++	{
++		if (blob.arrayBuffer)
++		{
++			blob.arrayBuffer().then(function(buf) { callback(buf); }, function() { callback(null); });
++			return;
++		}
++		var reader = new FileReader();
++		reader.onload = function() { callback(reader.result); };
++		reader.onerror = function() { callback(null); };
++		reader.readAsArrayBuffer(blob);
++	}
++	// "data:image/...;base64,..." or "data:image/svg+xml,<svg..." -> ArrayBuffer, or null for anything else.
++	function decodeDataUrl(src)
++	{
++		if (typeof src !== "string" || 0 !== src.indexOf("data:image/"))
++			return null;
++		var comma = src.indexOf(",");
++		if (comma < 0)
++			return null;
++		try
++		{
++			if (/;base64$/i.test(src.substring(0, comma)))
++				return binaryStringToBytes(window.atob(src.substring(comma + 1))).buffer;
++			return new TextEncoder().encode(decodeURIComponent(src.substring(comma + 1))).buffer;
++		}
++		catch (e)
++		{
++			return null;
++		}
++	}
++	// Formats uploaded as they are, from the signature of the clear bytes.
++	function sniffImageFormat(u8)
++	{
++		if (u8.length >= 8 && 0x89 === u8[0] && 0x50 === u8[1] && 0x4E === u8[2] && 0x47 === u8[3])
++			return "png";
++		if (u8.length >= 3 && 0xFF === u8[0] && 0xD8 === u8[1] && 0xFF === u8[2])
++			return "jpg";
++		if (u8.length >= 6 && 0x47 === u8[0] && 0x49 === u8[1] && 0x46 === u8[2] && 0x38 === u8[3])
++			return "gif";
++		if (u8.length >= 26 && 0x42 === u8[0] && 0x4D === u8[1])
++			return "bmp";
++		var head = bytesToBinaryString(u8.subarray(0, 1024));
++		if (/^(\xEF\xBB\xBF)?\s*</.test(head) && /<svg[\s>]/i.test(head))
++			return "svg";
++		return null;
++	}
++	// Any other format the browser decodes (webp, avif, ico...) -> png bytes, or null.
++	function convertToPng(data, callback)
++	{
++		var url = URL.createObjectURL(new Blob([data]));
++		var img = new Image();
++		img.onload = function()
++		{
++			URL.revokeObjectURL(url);
++			try
++			{
++				var canvas = document.createElement("canvas");
++				canvas.width = img.naturalWidth;
++				canvas.height = img.naturalHeight;
++				if (!canvas.width || !canvas.height)
++				{
++					callback(null);
++					return;
++				}
++				canvas.getContext("2d").drawImage(img, 0, 0);
++				canvas.toBlob(function(blob) {
++					if (!blob)
++						callback(null);
++					else
++						readBlob(blob, callback);
++				}, "image/png");
++			}
++			catch (e)
++			{
++				callback(null);
++			}
++		};
++		img.onerror = function()
++		{
++			URL.revokeObjectURL(url);
++			callback(null);
++		};
++		img.src = url;
++	}
++	function mapUploadStatus(status)
++	{
++		if (403 === status)
++			return Asc.c_oAscError.ID.VKeyEncrypt;
++		if (413 === status)
++			return Asc.c_oAscError.ID.UplImageSize;
++		if (415 === status)
++			return Asc.c_oAscError.ID.UplImageExt;
++		return Asc.c_oAscError.ID.UplImageUrl;
++	}
++	// Same URL as UploadImageFiles (editorscommon.js).
++	function getUploadUrl(api)
++	{
++		var url = UPLOAD_URL + "/" + api.documentId;
++		var params = [];
++		if (api.documentShardKey)
++			params.push(Asc.c_sShardKeyName + "=" + encodeURIComponent(api.documentShardKey));
++		if (api.documentWopiSrc)
++			params.push(Asc.c_sWopiSrcName + "=" + encodeURIComponent(api.documentWopiSrc));
++		if (api.documentUserSessionId)
++			params.push(Asc.c_sUserSessionIdName + "=" + encodeURIComponent(api.documentUserSessionId));
++		return params.length ? url + "?" + params.join("&") : url;
++	}
++
++	function CPostMessageCryptoProvider(info, refusal)
 +	{
 +		this.info = info || {};
-+		this.hostOrigin = this.info["hostOrigin"];
-+		this.cryptoMode = parseInt(this.info["cryptoMode"] || "1");
++		this.hostOrigin = normalizeOrigin(this.info["hostOrigin"]);
++		this.cryptoMode = 1;
++		this.broken = false;
 +		this.ready = false;
 +		this.queue = [];
 +		this.nextId = 1;
 +		this.pending = {};
-+		this.mediaUrls = {};
++		this.inflight = null;
++		this.media = {};        // image name (no "media/" prefix) -> { data: ArrayBuffer of the clear bytes, url: blob: URL }
++		this.mediaWaiting = {}; // image name -> callbacks waiting for its download and decryption
 +		this.saving = false;
++		this.downloadAction = undefined;
++
++		if (refusal)
++		{
++			// Never talk to anybody: encryption requests stay queued forever, the document never opens.
++			this.broken = true;
++			var t0 = this;
++			setTimeout(function() { t0.fatal(refusal); }, 0);
++			return;
++		}
 +
 +		var t = this;
-+		window.addEventListener("message", function(e) { t.onMessage(e); }, false);
++		this.listener = function(e) { t.onMessage(e); };
++		window.addEventListener("message", this.listener, false);
 +		this.request("init", {
 +			"info": this.info,
 +			"documentId": getApi() ? getApi().documentId : undefined,
@@ -80,16 +302,33 @@ index 00000000..efc43519
 +			t.queue = [];
 +			for (var i = 0; i < q.length; i++)
 +				t.post(q[i]);
-+		}, true);
++		}, true, INIT_TIMEOUT);
 +	}
 +
++	CPostMessageCryptoProvider.prototype.close = function()
++	{
++		this.broken = true;
++		this.ready = false;
++		this.queue = [];
++		for (var id in this.pending)
++			clearTimeout(this.pending[id].timer);
++		this.pending = {};
++		if (this.listener)
++			window.removeEventListener("message", this.listener, false);
++		this.listener = null;
++	};
 +	CPostMessageCryptoProvider.prototype.post = function(msg)
 +	{
++		if (this.broken)
++			return;
 +		msg[BRIDGE_KEY] = 1;
 +		var transfer = [];
 +		var args = msg["args"];
 +		if (args && args["bin"] instanceof ArrayBuffer)
 +			transfer.push(args["bin"]);
++		// Image requests always carry a buffer of their own (never one the bridge keeps).
++		if (args && args["data"] instanceof ArrayBuffer && ("encryptImage" === msg["method"] || "decryptImage" === msg["method"]))
++			transfer.push(args["data"]);
 +		window.parent.postMessage(msg, this.hostOrigin, transfer);
 +	};
 +	CPostMessageCryptoProvider.prototype.send = function(msg, bypassQueue)
@@ -101,11 +340,24 @@ index 00000000..efc43519
 +		}
 +		this.post(msg);
 +	};
-+	CPostMessageCryptoProvider.prototype.request = function(method, args, callback, bypassQueue)
++	CPostMessageCryptoProvider.prototype.request = function(method, args, callback, bypassQueue, timeout)
 +	{
 +		var id = this.nextId++;
++		var t = this;
 +		if (callback)
-+			this.pending[id] = callback;
++		{
++			var entry = {cb: callback, timer: null};
++			if (timeout)
++			{
++				entry.timer = setTimeout(function() {
++					if (t.pending[id] !== entry)
++						return;
++					delete t.pending[id];
++					callback("timeout");
++				}, timeout);
++			}
++			this.pending[id] = entry;
++		}
 +		this.send({"id": id, "method": method, "args": args}, bypassQueue);
 +	};
 +	CPostMessageCryptoProvider.prototype.notify = function(method, args)
@@ -114,7 +366,7 @@ index 00000000..efc43519
 +	};
 +	CPostMessageCryptoProvider.prototype.onMessage = function(e)
 +	{
-+		if (e.source !== window.parent || e.origin !== this.hostOrigin)
++		if (this.broken || e.source !== window.parent || e.origin !== this.hostOrigin)
 +			return;
 +		var msg = e.data;
 +		if (!msg || msg[BRIDGE_KEY] !== 1)
@@ -122,9 +374,10 @@ index 00000000..efc43519
 +
 +		if (msg["id"] !== undefined && this.pending[msg["id"]])
 +		{
-+			var cb = this.pending[msg["id"]];
++			var entry = this.pending[msg["id"]];
 +			delete this.pending[msg["id"]];
-+			cb(msg["error"], msg["result"]);
++			clearTimeout(entry.timer);
++			entry.cb(msg["error"], msg["result"]);
 +			return;
 +		}
 +
@@ -132,9 +385,10 @@ index 00000000..efc43519
 +		{
 +			case "onEncryption":
 +			{
++				var args = this.checkEncryptionAnswer(msg["args"]);
 +				var api = getApi();
-+				if (api)
-+					api["pluginMethod_OnEncryption"](msg["args"]);
++				if (args && api)
++					api["pluginMethod_OnEncryption"](args);
 +				break;
 +			}
 +			case "save":
@@ -144,8 +398,43 @@ index 00000000..efc43519
 +			}
 +		}
 +	};
++	// The host answers encryption requests with an event, without id: only accept the answer to the request in
++	// flight, of the same type and size, and never let an unencrypted item through to the Document Server.
++	CPostMessageCryptoProvider.prototype.checkEncryptionAnswer = function(args)
++	{
++		var sent = this.inflight;
++		if (!sent || !args || args["type"] !== sent.type)
++		{
++			this.fatal("unexpected encryption answer");
++			return null;
++		}
++		this.inflight = null;
++		if (!args["check"])
++			return args;
++		var data = args["data"];
++		if (!data || data.length !== sent.count)
++		{
++			this.fatal("encryption answer size mismatch");
++			return null;
++		}
++		if ("encryptData" === sent.type)
++		{
++			for (var i = 0; i < data.length; i++)
++			{
++				if (typeof data[i] !== "string" || 0 !== data[i].indexOf(HEADER))
++				{
++					this.fatal("encryption answer is not encrypted");
++					return null;
++				}
++			}
++		}
++		return args;
++	};
 +	CPostMessageCryptoProvider.prototype.fatal = function(text)
 +	{
++		this.broken = true;
++		this.ready = false;
++		this.queue = [];
 +		var api = getApi();
 +		if (api)
 +			api.sendEvent("asc_onError", Asc.c_oAscError.ID.DataEncrypted, Asc.c_oAscError.Level.Critical);
@@ -171,6 +460,13 @@ index 00000000..efc43519
 +	// --- co-editing changes ------------------------------------------------------------------------------
 +	CPostMessageCryptoProvider.prototype.sendToEncryption = function(obj)
 +	{
++		var type = obj && obj["type"];
++		if (("encryptData" !== type && "decryptData" !== type) || !obj["data"] || this.inflight)
++		{
++			this.fatal("unexpected encryption request");
++			return;
++		}
++		this.inflight = {type: type, count: obj["data"].length};
 +		this.notify("encryption", obj);
 +	};
 +
@@ -185,31 +481,40 @@ index 00000000..efc43519
 +				callback(null);
 +				return;
 +			}
++			wrapImages();
 +			var urls = {};
 +			var media = res["media"] || {};
 +			for (var name in media)
 +			{
-+				var blobUrl = URL.createObjectURL(new Blob([media[name]]));
-+				t.mediaUrls[name] = blobUrl;
-+				urls[AscCommon.g_oDocumentUrls.mediaPrefix + name] = blobUrl;
++				if (!isMediaName(name) || !(media[name] instanceof ArrayBuffer))
++				{
++					if (window.console)
++						window.console.error("crypto bridge: openFile: invalid image " + name);
++					continue;
++				}
++				urls[AscCommon.g_oDocumentUrls.mediaPrefix + name] = t.addMedia(name, media[name]).url;
 +			}
 +			AscCommon.g_oDocumentUrls.addUrls(urls);
 +			callback(new Uint8Array(res["stream"]));
-+		});
++		}, false, FILE_TIMEOUT);
 +	};
 +
 +	// --- save --------------------------------------------------------------------------------------------
 +	CPostMessageCryptoProvider.prototype.saveFile = function()
 +	{
 +		var api = getApi();
-+		if (!api || this.saving)
++		if (!api || this.saving || this.broken)
 +			return;
 +		this.saving = true;
 +		api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
 +
 +		var t = this;
++		var done = false;
 +		var end = function(ok)
 +		{
++			if (done)
++				return;
++			done = true;
 +			t.saving = false;
 +			api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
 +			if (!ok)
@@ -217,6 +522,37 @@ index 00000000..efc43519
 +			t.notify("saved", {"ok": ok});
 +		};
 +
++		// The file is a snapshot of this editor: wait until the remote changes already received are decrypted and
++		// applied (and our own sent), so they are part of it. If the queue does not drain, fail the save.
++		var deadline = Date.now() + SAVE_IDLE_TIMEOUT;
++		var waitIdle = function()
++		{
++			var worker = AscCommon.EncryptionWorker;
++			if (worker && (worker.arrData.length > 0 || t.inflight))
++			{
++				if (Date.now() > deadline)
++				{
++					end(false);
++					return;
++				}
++				setTimeout(waitIdle, 50);
++				return;
++			}
++			try
++			{
++				t.buildAndSend(api, end);
++			}
++			catch (e)
++			{
++				if (window.console)
++					window.console.error("crypto bridge: save: " + e);
++				end(false);
++			}
++		};
++		waitIdle();
++	};
++	CPostMessageCryptoProvider.prototype.buildAndSend = function(api, end)
++	{
 +		// getFileAsFromChanges() -> { header: "DOCY;v10;<size>;", data: <base64 of the binary> } (asc_nativeGetFile3).
 +		// With noBase64 the writer already puts "DOCY;v10;0;" at the start of the binary (WriteToMemory), which is
 +		// exactly the Editor.bin x2t expects. Adding file.header in front of it makes x2t output an empty document.
@@ -238,7 +574,104 @@ index 00000000..efc43519
 +			bin.set(file.data, header.length);
 +		}
 +
-+		this.request("buildFile", {"bin": bin.buffer, "media": Object.keys(AscCommon.g_oDocumentUrls.getUrls())}, function(err, res) {
++		var t = this;
++		this.collectMedia(api, function(media) {
++			if (!media || t.broken)
++			{
++				end(false);
++				return;
++			}
++			t.sendBuild(api, bin.buffer, media, end);
++		});
++	};
++	// Clear bytes of every image of the document, by the name Editor.bin gives it: opened with the document,
++	// inserted here, inserted by co-editors (downloaded and decrypted now if not shown yet). Called right after
++	// the snapshot, so the list of images is the one of the snapshot. callback(null) if an image of the document
++	// cannot be had: the host would then build a file without it.
++	CPostMessageCryptoProvider.prototype.collectMedia = function(api, callback)
++	{
++		var t = this;
++		var prefix = AscCommon.g_oDocumentUrls.mediaPrefix;
++		var used = {};
++		try
++		{
++			var logicDocument = api.WordControl && api.WordControl.m_oLogicDocument;
++			var images = (logicDocument && logicDocument.Get_AllImageUrls) ? logicDocument.Get_AllImageUrls() : [];
++			for (var i = 0; i < images.length; i++)
++			{
++				var local = AscCommon.g_oDocumentUrls.getImageLocal(images[i]) || images[i];
++				var usedName = mediaNameFromKey(prefix + local);
++				if (usedName)
++					used[usedName] = true;
++			}
++		}
++		catch (e)
++		{
++		}
++
++		var media = {};
++		for (var name in this.media)
++			media[name] = this.media[name].data;
++
++		var missing = [];
++		var urls = AscCommon.g_oDocumentUrls.getUrls();
++		for (var key in urls)
++		{
++			var keyName = mediaNameFromKey(key);
++			if (keyName && !media[keyName])
++				missing.push({name: keyName, url: urls[key]});
++		}
++
++		var count = missing.length;
++		var failed = false;
++		var finish = function()
++		{
++			if (0 !== count)
++				return;
++			callback(failed ? null : media);
++		};
++		var onImage = function(item, data)
++		{
++			if (data)
++			{
++				media[item.name] = data;
++			}
++			else if (used[item.name])
++			{
++				failed = true;
++				if (window.console)
++					window.console.error("crypto bridge: save: image " + item.name + " unavailable");
++			}
++			count--;
++			finish();
++		};
++		for (var j = 0; j < missing.length; j++)
++		{
++			(function(item) {
++				if (typeof item.url === "string" && 0 === item.url.indexOf("blob:"))
++				{
++					var xhr = new XMLHttpRequest();
++					xhr.open("GET", item.url, true);
++					xhr.responseType = "arraybuffer";
++					xhr.onload = function() { onImage(item, 200 === xhr.status ? xhr.response : null); };
++					xhr.onerror = function() { onImage(item, null); };
++					xhr.send();
++				}
++				else if (t.getEncryptedMediaName(item.url) === item.name)
++				{
++					t.getMedia(item.name, item.url, function(stored) { onImage(item, stored && stored.data); });
++				}
++				else
++				{
++					onImage(item, null);
++				}
++			})(missing[j]);
++		}
++		finish();
++	};
++	CPostMessageCryptoProvider.prototype.sendBuild = function(api, bin, media, end)
++	{
++		this.request("buildFile", {"bin": bin, "media": media}, function(err, res) {
 +			if (err || !res || !res["file"])
 +			{
 +				end(false);
@@ -249,30 +682,307 @@ index 00000000..efc43519
 +				new Uint8Array(res["file"]),
 +				function() { end(false); },
 +				function() { end(true); });
-+		});
++		}, false, FILE_TIMEOUT);
 +	};
 +	CPostMessageCryptoProvider.prototype.buildCryptedStart = function() { this.saveFile(); };
 +	CPostMessageCryptoProvider.prototype.buildCryptedEnd = function(ok) {};
 +	CPostMessageCryptoProvider.prototype.onUpdateFileAfterBuild = function() {};
 +
 +	// --- export ------------------------------------------------------------------------------------------
-+	// Returning true keeps sdkjs from sending the document to the Document Server for conversion.
++	// Returning true keeps sdkjs from sending the document to the Document Server for conversion. The host
++	// handles the export on its own: end the action started by downloadAs, or the editor stays blocked.
 +	CPostMessageCryptoProvider.prototype.cryptoDownloadAs = function(data, fileType, paramXml)
 +	{
 +		var buf = (data instanceof Uint8Array) ? data.slice().buffer : data;
 +		this.notify("downloadAs", {"data": buf, "fileType": fileType, "paramXml": paramXml});
++		var api = getApi();
++		if (api && this.downloadAction)
++			api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, this.downloadAction);
++		this.downloadAction = undefined;
++		window.isCloudCryptoDownloadAs = undefined;
 +		return true;
 +	};
 +
 +	// --- images ------------------------------------------------------------------------------------------
-+	// Not supported yet: inserting a local image in encrypted mode is refused rather than uploaded in clear.
-+	CPostMessageCryptoProvider.prototype.openFilenameDialog = function(filter, multi, callback) { this.fatal("images: not supported"); };
-+	CPostMessageCryptoProvider.prototype.downloadFiles = function(urls, opts, callback) { this.fatal("images: not supported"); };
++	CPostMessageCryptoProvider.prototype.addMedia = function(name, data)
++	{
++		var item = {data: data, url: createImageUrl(data, name)};
++		this.media[name] = item;
++		return item;
++	};
++	// Name of the image behind a Document Server URL of this document ("pathurls", /upload), or null.
++	CPostMessageCryptoProvider.prototype.getEncryptedMediaName = function(url)
++	{
++		if (typeof url !== "string" || !url || 0 === url.indexOf("blob:") || 0 === url.indexOf("data:"))
++			return null;
++		return mediaNameFromKey(AscCommon.g_oDocumentUrls.getLocal(url));
++	};
++	// Clear bytes -> {fmt, data} ready to upload, or null if the format is not supported.
++	CPostMessageCryptoProvider.prototype.prepareImage = function(data, callback)
++	{
++		var fmt = sniffImageFormat(new Uint8Array(data));
++		if (fmt)
++		{
++			callback({fmt: fmt, data: data});
++			return;
++		}
++		convertToPng(data, function(png) { callback(png ? {fmt: "png", data: png} : null); });
++	};
++	// Clear image bytes -> encrypted by the host -> POST /upload. callback(error, path, url): path "media/<name>"
++	// as the Document Server named it, url a blob: URL of the clear bytes, both registered in g_oDocumentUrls.
++	CPostMessageCryptoProvider.prototype.uploadImage = function(api, clear, callback)
++	{
++		var t = this;
++		this.prepareImage(clear, function(img) {
++			if (!img)
++			{
++				callback(Asc.c_oAscError.ID.UplImageExt);
++				return;
++			}
++			t.request("encryptImage", {"data": img.data.slice(0)}, function(err, res) {
++				var opaque = res && res["data"];
++				if (err || !(opaque instanceof ArrayBuffer) || !opaque.byteLength)
++				{
++					if (window.console)
++						window.console.error("crypto bridge: encryptImage: " + (err || "no data"));
++					callback(Asc.c_oAscError.ID.UplImageUrl);
++					return;
++				}
++				// Desktop format (EncryptionWorker.receiveChanges): base64 keeps the stored body plain text, so that no
++				// image sniffer on the way (sharp in /upload) can mistake it for an image.
++				var body = HEADER + img.fmt + ";" + window.btoa(bytesToBinaryString(new Uint8Array(opaque)));
++				var xhr = new XMLHttpRequest();
++				xhr.open("POST", getUploadUrl(api), true);
++				xhr.setRequestHeader("Content-Type", "application/octet-stream");
++				xhr.setRequestHeader("Authorization", "Bearer " + api.CoAuthoringApi.get_jwt());
++				xhr.onreadystatechange = function()
++				{
++					if (4 !== xhr.readyState)
++						return;
++					if (200 !== xhr.status && 1223 !== xhr.status)
++					{
++						callback(mapUploadStatus(xhr.status));
++						return;
++					}
++					var path = null;
++					try
++					{
++						var answer = JSON.parse(xhr.responseText);
++						for (var key in answer)
++						{
++							path = key;
++							break;
++						}
++					}
++					catch (e)
++					{
++					}
++					var name = mediaNameFromKey(path);
++					if (!name || getExt(name) !== img.fmt)
++					{
++						callback(Asc.c_oAscError.ID.UplImageUrl);
++						return;
++					}
++					var item = t.addMedia(name, img.data);
++					var urls = {};
++					urls[path] = item.url;
++					AscCommon.g_oDocumentUrls.addUrls(urls);
++					callback(Asc.c_oAscError.ID.No, path, item.url);
++				};
++				xhr.send(body);
++			}, false, IMAGE_TIMEOUT);
++		});
++	};
++	// AscCommon.UploadImageFiles in encrypted mode: file dialog, drag and drop, shape and content control images.
++	CPostMessageCryptoProvider.prototype.uploadImageFiles = function(files, callback)
++	{
++		var api = getApi();
++		var t = this;
++		if (!files || !files.length)
++		{
++			callback(Asc.c_oAscError.ID.UplImageFileCount);
++			return;
++		}
++		var list = [];
++		for (var i = 0; i < files.length; i++)
++			list.push(files[i]);
++		var urls = [];
++		var next = function(index)
++		{
++			if (index === list.length)
++			{
++				callback(Asc.c_oAscError.ID.No, urls);
++				return;
++			}
++			readBlob(list[index], function(data) {
++				if (!data)
++				{
++					callback(Asc.c_oAscError.ID.UplImageUrl);
++					return;
++				}
++				t.uploadImage(api, data, function(error, path, url) {
++					if (Asc.c_oAscError.ID.No !== error)
++					{
++						callback(error);
++						return;
++					}
++					urls.push(url);
++					next(index + 1);
++				});
++			});
++		};
++		next(0);
++	};
++	// AscCommon.sendImgUrls in encrypted mode. data: URLs (pasted bitmaps, plugins) are uploaded encrypted; any
++	// other URL is refused, because "imgurls" has the Document Server download and store it in clear.
++	CPostMessageCryptoProvider.prototype.sendImgUrls = function(api, images, callback, bNotShowError)
++	{
++		var t = this;
++		var result = [];
++		var error = Asc.c_oAscError.ID.No;
++		api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.LoadImage);
++		var next = function(index)
++		{
++			if (index === images.length)
++			{
++				api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.LoadImage);
++				if (Asc.c_oAscError.ID.No !== error && !bNotShowError)
++					api.sendEvent("asc_onError", error, Asc.c_oAscError.Level.NoCritical);
++				callback(result);
++				return;
++			}
++			var src = images[index];
++			var local = (typeof src === "string") ? AscCommon.g_oDocumentUrls.getImageLocal(src) : null;
++			if (local)
++			{
++				result.push({"url": src, "path": AscCommon.g_oDocumentUrls.mediaPrefix + local});
++				next(index + 1);
++				return;
++			}
++			var data = decodeDataUrl(src);
++			if (!data)
++			{
++				refused("image by url");
++				error = Asc.c_oAscError.ID.AccessDeny;
++				result.push({"url": "error", "path": "error"});
++				next(index + 1);
++				return;
++			}
++			t.uploadImage(api, data, function(uploadError, path, url) {
++				if (Asc.c_oAscError.ID.No !== uploadError)
++				{
++					error = uploadError;
++					result.push({"url": "error", "path": "error"});
++				}
++				else
++				{
++					result.push({"url": url, "path": path});
++				}
++				next(index + 1);
++			});
++		};
++		next(0);
++	};
++	// Encrypted image stored on the Document Server -> {data, url} (clear bytes, blob: URL), once per name.
++	CPostMessageCryptoProvider.prototype.getMedia = function(name, url, callback)
++	{
++		if (this.media[name])
++		{
++			callback(this.media[name]);
++			return;
++		}
++		if (this.mediaWaiting[name])
++		{
++			this.mediaWaiting[name].push(callback);
++			return;
++		}
++		this.mediaWaiting[name] = [callback];
++		var t = this;
++		var done = function(item)
++		{
++			var waiting = t.mediaWaiting[name] || [];
++			delete t.mediaWaiting[name];
++			for (var i = 0; i < waiting.length; i++)
++				waiting[i](item);
++		};
++		var fail = function(why)
++		{
++			if (window.console)
++				window.console.error("crypto bridge: image " + name + ": " + why);
++			done(null);
++		};
++		var xhr = new XMLHttpRequest();
++		xhr.open("GET", url, true);
++		xhr.responseType = "arraybuffer";
++		xhr.onload = function()
++		{
++			if (200 !== xhr.status || !(xhr.response instanceof ArrayBuffer))
++			{
++				fail("download " + xhr.status);
++				return;
++			}
++			// "ENCRYPTED;<fmt>;<base64>", as uploadImage stores it. Anything else is not ours: never show it.
++			var body = new Uint8Array(xhr.response);
++			var head = bytesToBinaryString(body.subarray(0, 32));
++			var sep = (0 === head.indexOf(HEADER)) ? head.indexOf(";", HEADER.length) : -1;
++			if (sep < 0)
++			{
++				fail("not encrypted");
++				return;
++			}
++			var opaque;
++			try
++			{
++				opaque = binaryStringToBytes(window.atob(bytesToBinaryString(body.subarray(sep + 1)))).buffer;
++			}
++			catch (e)
++			{
++				fail("bad encoding");
++				return;
++			}
++			t.request("decryptImage", {"data": opaque}, function(err, res) {
++				var clear = res && res["data"];
++				if (err || !(clear instanceof ArrayBuffer))
++				{
++					fail("decryptImage: " + (err || "no data"));
++					return;
++				}
++				done(t.addMedia(name, clear));
++			}, false, IMAGE_TIMEOUT);
++		};
++		xhr.onerror = function() { fail("download"); };
++		xhr.send();
++	};
++	// Image loader hook: shows an image inserted by a co-editor from the decrypted bytes.
++	CPostMessageCryptoProvider.prototype.loadEncryptedImage = function(image, url, name)
++	{
++		this.getMedia(name, url, function(item) {
++			if (!item)
++			{
++				if (image.onerror)
++					image.onerror();
++				return;
++			}
++			// From now on the image is the blob: URL, as for the images opened with the document. The loader keeps
++			// the image under both URLs, so that nothing is loaded twice.
++			var loader = AscCommon.g_image_loader;
++			if (loader && loader.map_image_index[url] && !loader.map_image_index[item.url])
++				loader.map_image_index[item.url] = loader.map_image_index[url];
++			var urls = {};
++			urls[AscCommon.g_oDocumentUrls.mediaPrefix + name] = item.url;
++			AscCommon.g_oDocumentUrls.addUrls(urls);
++			image.src = item.url;
++		});
++	};
++	// Desktop password flow only (EncryptionWorker.isCryptoImages stays false, see the header).
++	CPostMessageCryptoProvider.prototype.openFilenameDialog = function(filter, multi, callback) { callback && callback([]); };
++	CPostMessageCryptoProvider.prototype.downloadFiles = function(urls, opts, callback) { callback && callback({}); };
 +	CPostMessageCryptoProvider.prototype.getImageBase64 = function() { return ""; };
 +	CPostMessageCryptoProvider.prototype.getImageFormat = function() { return ""; };
 +	CPostMessageCryptoProvider.prototype.removeFile = function() {};
 +	CPostMessageCryptoProvider.prototype.preloadCryptoImage = function() {};
 +	CPostMessageCryptoProvider.prototype.getCryptoImageBase = function() { return ""; };
++	CPostMessageCryptoProvider.prototype.getCryptoImageBase64 = function() { return ""; };
 +	CPostMessageCryptoProvider.prototype.resaveFile = function(src, data) { return null; };
 +
 +	// --- misc --------------------------------------------------------------------------------------------
@@ -282,11 +992,174 @@ index 00000000..efc43519
 +	CPostMessageCryptoProvider.prototype.nativeViewerOpen = function() {};
 +	CPostMessageCryptoProvider.prototype.getOpenedFile = function() { return null; };
 +
++	// --- clear-text guards -------------------------------------------------------------------------------
++	function refused(what)
++	{
++		if (window.console)
++			window.console.error("crypto bridge: refused in encrypted mode: " + what);
++	}
++	function wrapApi(api)
++	{
++		if (api.divCryptoWrapped)
++			return;
++		api.divCryptoWrapped = true;
++		// Chat messages go to the Document Server in clear, which keeps and replays them.
++		api["asc_coAuthoringChatSendMessage"] = function()
++		{
++			refused("chat");
++			api.sendEvent("asc_onError", Asc.c_oAscError.ID.AccessDeny, Asc.c_oAscError.Level.NoCritical);
++		};
++		// cryptoDownloadAs has to end the action that downloadAs started.
++		var downloadAs = api.downloadAs;
++		if (downloadAs)
++		{
++			api.downloadAs = function(actionType)
++			{
++				if (activeProvider)
++					activeProvider.downloadAction = actionType;
++				return downloadAs.apply(this, arguments);
++			};
++		}
++	}
++
++	// Installed when this file loads, before word/api.js keeps its own reference to sendCommand.
++	var sendCommand = AscCommon.sendCommand;
++	AscCommon.sendCommand = function(editor, fCallback, rdata, dataContainer)
++	{
++		// savetype: the document itself goes to the Document Server for a conversion. imgurls: the Document
++		// Server fetches and stores images (pasted, inserted by URL) in clear.
++		if (isActive() && rdata && (null != rdata["savetype"] || "imgurls" === rdata["c"]))
++		{
++			refused("command " + rdata["c"]);
++			if (fCallback)
++				fCallback(null, true, 403);
++			else if (editor && editor.fCurCallback)
++				editor.fCurCallback({"type": rdata["c"], "status": "err", "data": "-1"});
++			return;
++		}
++		return sendCommand.apply(this, arguments);
++	};
++	AscCommon["sendCommand"] = AscCommon.sendCommand;
++
++	var uploadImageFiles = AscCommon.UploadImageFiles;
++	AscCommon.UploadImageFiles = function(files, documentId, documentUserId, jwt, shardKey, wopiSrc, userSessionId, callback)
++	{
++		if (isActive())
++		{
++			activeProvider.uploadImageFiles(files, callback);
++			return;
++		}
++		return uploadImageFiles.apply(this, arguments);
++	};
++	AscCommon["UploadImageFiles"] = AscCommon.UploadImageFiles;
++
++	// Only the Desktop flow (EncryptionWorker.addCryproImagesFromUrls) uploads through here.
++	var uploadImageUrls = AscCommon.UploadImageUrls;
++	AscCommon.UploadImageUrls = function(files, documentId, documentUserId, jwt, shardKey, wopiSrc, userSessionId, callback)
++	{
++		if (isActive())
++		{
++			refused("image upload");
++			callback([]);
++			return;
++		}
++		return uploadImageUrls.apply(this, arguments);
++	};
++	AscCommon["UploadImageUrls"] = AscCommon.UploadImageUrls;
++
++	// wordcopypaste.js (sendImgUrls) and GlobalLoaders.js (g_image_loader) are in sdk-all.js, which web-apps loads
++	// after sdk-all-min.js (this file) and, usually, after asc_setDocInfo has created the provider. Hooked when the
++	// provider is created and again when the document opens (openFileCrypt), before any image is loaded. Both
++	// callers look these up at call time.
++	function wrapImages()
++	{
++		var sendImgUrls = AscCommon.sendImgUrls;
++		if (sendImgUrls && !sendImgUrls.divCryptoWrapped)
++		{
++			var wrappedSendImgUrls = function(api, images, callback, bNotShowError, token)
++			{
++				if (isActive())
++				{
++					activeProvider.sendImgUrls(api, images, callback, bNotShowError);
++					return;
++				}
++				return sendImgUrls.apply(this, arguments);
++			};
++			wrappedSendImgUrls.divCryptoWrapped = true;
++			AscCommon.sendImgUrls = wrappedSendImgUrls;
++			AscCommon["sendImgUrls"] = wrappedSendImgUrls;
++		}
++
++		var loader = AscCommon.g_image_loader;
++		if (loader && !loader.divCryptoWrapped)
++		{
++			loader.divCryptoWrapped = true;
++			var loadImageByUrl = loader.loadImageByUrl;
++			loader.loadImageByUrl = function(image, url, isDisableCrypto)
++			{
++				if (isActive() && image)
++				{
++					// A retry (backoffOnErrorImg) passes the current src of the image: start again from its URL.
++					if (image.divCryptoUrl && (!url || url === image.src))
++						url = image.divCryptoUrl;
++					var name = activeProvider.getEncryptedMediaName(url);
++					if (name)
++					{
++						image.divCryptoUrl = url;
++						activeProvider.loadEncryptedImage(image, url, name);
++						return;
++					}
++				}
++				return loadImageByUrl.apply(this, arguments);
++			};
++		}
++	}
++
++	function resetEncryptionWorker()
++	{
++		var w = AscCommon.EncryptionWorker;
++		if (!w)
++			return;
++		if (-1 !== w.nextChangesTimeoutId)
++			clearTimeout(w.nextChangesTimeoutId);
++		w.nextChangesTimeoutId = -1;
++		w.arrData = [];
++		w.divInFlight = 0;
++		w.handleChangesCallback = null;
++		w.isChangesHandled = false;
++		w.isExistDecryptedChanges = false;
++	}
++
 +	AscCommon.createCryptoProvider = function(info)
 +	{
-+		if (!info || !info["hostOrigin"] || window.parent === window)
++		if (!info)
 +			return;
-+		AscCommon.CryptoProvider = new CPostMessageCryptoProvider(info);
++
++		if (activeProvider)
++		{
++			// refreshFile reopens the document in this iframe. Drop the old provider (its listener would handle
++			// every answer a second time, and its late answers belong to the old session) and the EncryptionWorker
++			// queue of the old session, so the changes of the reopened document are decrypted again.
++			activeProvider.close();
++			activeProvider = null;
++			resetEncryptionWorker();
++		}
++
++		var refusal = null;
++		if (window.parent === window)
++			refusal = "the editor is not in an iframe";
++		else if (!normalizeOrigin(info["hostOrigin"]))
++			refusal = "invalid hostOrigin";
++		else if (undefined !== info["cryptoMode"] && 1 !== parseInt(info["cryptoMode"], 10))
++			refusal = "unsupported cryptoMode";
++
++		var provider = new CPostMessageCryptoProvider(info, refusal);
++		activeProvider = provider;
++		AscCommon.CryptoProvider = provider;
++		var api = getApi();
++		if (api)
++			wrapApi(api);
++		wrapImages();
 +	};
 +	AscCommon["createCryptoProvider"] = AscCommon.createCryptoProvider;
 +	AscCommon.CPostMessageCryptoProvider = CPostMessageCryptoProvider;
@@ -299,7 +1172,7 @@ index 503eaf3b..729627ff 100644
  			"common/macro-recorder.js",
  			"common/apiBase.js",
  			"common/apiBase_plugins.js",
-+			"common/cryptoBridge.js",
++				"common/cryptoBridge.js",
  			"word/apiCommon.js",
  			"word/api.js",
  			"word/api_plugins.js",
