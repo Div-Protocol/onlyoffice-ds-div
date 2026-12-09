@@ -47,6 +47,10 @@ if (( ${#JWT_SECRET} < 32 )) || [[ ! "${JWT_SECRET}" =~ ^[A-Za-z0-9+/=._-]+$ ]];
     exit 1
 fi
 
+# Un docker restart garde /var/run : le pid et la socket du supervisord d'avant font croire au script de
+# l'image que supervisor tourne déjà, et docservice ne redémarre jamais (constaté le 08/12, nginx répond 502).
+rm -f /var/run/supervisord.pid /var/run/supervisor.sock
+
 [[ -f /opt/div/VERSION ]] && echo "DIV : $(cat /opt/div/VERSION)"
 
 exec /app/ds/run-document-server.sh "$@"

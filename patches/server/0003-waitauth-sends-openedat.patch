@@ -1,0 +1,19 @@
+diff --git a/DocService/sources/DocsCoServer.js b/DocService/sources/DocsCoServer.js
+index fd3b181..b59b8f8 100644
+--- a/DocService/sources/DocsCoServer.js
++++ b/DocService/sources/DocsCoServer.js
+@@ -4237,9 +4237,13 @@ exports.install = function (server, app, callbackFunction) {
+             participants = getParticipants(data.docId, true, data.userId, true);
+             if (participants.length > 0) {
+               yield* sendAuthChanges(ctx, data.docId, participants);
++              // DIV: an editor that waited for the first one (waitAuth) gets openedAt too, like the auth answer: the
++              // encrypted mode tells the session the changes belong to by it, and opens the base of that session.
++              const authRows = yield taskResult.select(ctx, data.docId);
++              const openedAt = canvasService.getOpenedAt(authRows.length > 0 ? authRows[0] : null);
+               for (i = 0; i < participants.length; ++i) {
+                 participant = participants[i];
+-                yield* sendAuthInfo(ctx, participant, false, data.participantsMap);
++                yield* sendAuthInfo(ctx, participant, false, data.participantsMap, undefined, openedAt);
+               }
+             }
+             break;

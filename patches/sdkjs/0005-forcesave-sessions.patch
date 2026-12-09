@@ -1,0 +1,220 @@
+diff --git a/common/cryptoBridge.js b/common/cryptoBridge.js
+index 1cac5b55..af6933aa 100644
+--- a/common/cryptoBridge.js
++++ b/common/cryptoBridge.js
+@@ -30,12 +30,18 @@
+  *   host   -> editor { id, result } | { id, error }   answer to a request
+  *   host   -> editor { event, args }                  host-initiated message
+  * Requests: "init" {info, documentId, userId}, "encryption" <obj> (no answer: the host replies with the
+- *   "onEncryption" event), "openFile" {title, url} -> {stream: ArrayBuffer, media: {name: ArrayBuffer}},
+- *   "buildFile" {bin: ArrayBuffer, media: {name: ArrayBuffer}} -> {file: ArrayBuffer, ext},
++ *   "onEncryption" event), "openFile" {title, url, session} -> {stream: ArrayBuffer, media: {name: ArrayBuffer}},
++ *   "buildFile" {bin: ArrayBuffer, media: {name: ArrayBuffer}, session} -> {file: ArrayBuffer, ext},
+  *   "encryptImage" {data: ArrayBuffer} -> {data: ArrayBuffer}, "decryptImage" {data: ArrayBuffer} -> {data: ArrayBuffer},
+  *   "downloadAs" {data, fileType}, "saved" {ok}, "execCommand" {command, param}, "systemMessage" <obj>.
+- * Events: "onEncryption" <obj> (forwarded to api.pluginMethod_OnEncryption), "save" (build, encrypt and
++ * Events: "onEncryption" <obj> (forwarded to api.pluginMethod_OnEncryption), "save" {auto} (build, encrypt and
+  *   send the file to the Document Server through POST /savefile).
++ *
++ * Sessions. Every save is a forcesave (/savefile?forcesavetype=...): the Document Server keeps the session, its
++ * changes and the document key, and calls the integrator back with status 6. The changes it replays to an editor
++ * that opens later apply to the file the session started from, not to the last saved one: "session"
++ * ("<documentId>|<openedAt>", openedAt being fixed when the Document Server creates the session) tells the host
++ * which session the editor joins, so that it opens that base, and which session a saved file belongs to.
+  * Until the host answers "init", encryption requests are queued, never sent in clear.
+  * One encryption request is in flight at a time (EncryptionWorker): its answer must have the same type and,
+  * when successful, as many items as sent; encrypted items must carry the "ENCRYPTED;" header.
+@@ -68,6 +74,9 @@
+ 	var FILE_TIMEOUT = 180000;
+ 	var SAVE_IDLE_TIMEOUT = 15000;
+ 	var IMAGE_TIMEOUT = 60000;
++	var SAVE_URL = "../../../../savefile"; // sSaveFileLocalUrl of editorscommon.js
++	var FORCESAVE_BUTTON = 1; // c_oAscForceSaveTypes of the server: a save asked by the user
++	var FORCESAVE_TIMEOUT = 2; // a save asked by the host on its own (periodic)
+ 	var UPLOAD_URL = "../../../../upload"; // sUploadServiceLocalUrl of editorscommon.js
+ 	var IMAGE_MIME = {
+ 		"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "bmp": "image/bmp",
+@@ -387,7 +396,7 @@
+ 			}
+ 			case "save":
+ 			{
+-				this.saveFile();
++				this.saveFile(!!(msg["args"] && msg["args"]["auto"]));
+ 				break;
+ 			}
+ 		}
+@@ -465,10 +474,42 @@
+ 	};
+ 
+ 	// --- open --------------------------------------------------------------------------------------------
++	// The session this editor is in, or null until the Document Server has answered the auth (openedAt).
++	function sessionOf(api)
++	{
++		if (!api || !api.documentId || null == api.openedAt)
++			return null;
++		return api.documentId + "|" + api.openedAt;
++	}
++	// The auth and openFileCrypt start together (_onOpenCommand): the host needs the session to pick the file
++	// the session changes apply to, so the request waits for the auth answer.
+ 	CPostMessageCryptoProvider.prototype.openFileCrypt = function(title, url, callback)
+ 	{
+ 		var t = this;
+-		this.request("openFile", {"title": title, "url": url}, function(err, res) {
++		var deadline = Date.now() + INIT_TIMEOUT;
++		var waitSession = function()
++		{
++			var session = sessionOf(getApi());
++			if (session)
++			{
++				t.openSession = session;
++				t.requestOpenFile(title, url, session, callback);
++				return;
++			}
++			if (Date.now() > deadline)
++			{
++				t.fatal("openFile: no session from the Document Server");
++				callback(null);
++				return;
++			}
++			setTimeout(waitSession, 50);
++		};
++		waitSession();
++	};
++	CPostMessageCryptoProvider.prototype.requestOpenFile = function(title, url, session, callback)
++	{
++		var t = this;
++		this.request("openFile", {"title": title, "url": url, "session": session}, function(err, res) {
+ 			if (err || !res || !res["stream"])
+ 			{
+ 				t.fatal("openFile: " + err);
+@@ -494,13 +535,23 @@
+ 	};
+ 
+ 	// --- save --------------------------------------------------------------------------------------------
+-	CPostMessageCryptoProvider.prototype.saveFile = function()
++	// auto: a periodic save asked by the host. It does not block the editor and reports no error dialog: the
++	// host shows the state of the Drive. A save asked while one runs is played right after it.
++	CPostMessageCryptoProvider.prototype.saveFile = function(auto)
+ 	{
+ 		var api = getApi();
+-		if (!api || this.saving || this.broken)
++		if (!api || this.broken)
++			return;
++		if (this.saving)
++		{
++			/* one save is queued; a save asked by the user wins over a periodic one */
++			this.saveAgain = (undefined === this.saveAgain || this.saveAgain) && !!auto;
+ 			return;
++		}
+ 		this.saving = true;
+-		api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
++		this.saveAgain = undefined;
++		if (!auto)
++			api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
+ 
+ 		var t = this;
+ 		var done = false;
+@@ -510,11 +561,26 @@
+ 				return;
+ 			done = true;
+ 			t.saving = false;
+-			api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
+-			if (!ok)
++			if (!auto)
++				api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.Save);
++			if (!ok && !auto)
+ 				api.sendEvent("asc_onError", Asc.c_oAscError.ID.ConvertationSaveError, Asc.c_oAscError.Level.NoCritical);
+-			t.notify("saved", {"ok": ok});
++			t.notify("saved", {"ok": ok, "auto": auto});
++			var again = t.saveAgain;
++			t.saveAgain = undefined;
++			if (undefined !== again)
++				t.saveFile(again);
+ 		};
++		/* The session changes once the Document Server lost it (restart): the base this editor opened is then not
++		   the base of the new session, and a file saved for it would make the next editor replay on the wrong base. */
++		if (sessionOf(api) !== this.openSession)
++		{
++			if (window.console)
++				window.console.error("crypto bridge: save: the session changed since the opening");
++			end(false);
++			return;
++		}
++		var forceSaveType = auto ? FORCESAVE_TIMEOUT : FORCESAVE_BUTTON;
+ 
+ 		// The file is a snapshot of this editor: wait until the remote changes already received are decrypted and
+ 		// applied (and our own sent), so they are part of it. If the queue does not drain, fail the save.
+@@ -534,7 +600,7 @@
+ 			}
+ 			try
+ 			{
+-				t.buildAndSend(api, end);
++				t.buildAndSend(api, forceSaveType, end);
+ 			}
+ 			catch (e)
+ 			{
+@@ -545,7 +611,7 @@
+ 		};
+ 		waitIdle();
+ 	};
+-	CPostMessageCryptoProvider.prototype.buildAndSend = function(api, end)
++	CPostMessageCryptoProvider.prototype.buildAndSend = function(api, forceSaveType, end)
+ 	{
+ 		// getFileAsFromChanges() -> { header: "DOCY;v10;<size>;", data: <base64 of the binary> } (asc_nativeGetFile3).
+ 		// With noBase64 the writer already puts "DOCY;v10;0;" at the start of the binary (WriteToMemory), which is
+@@ -575,7 +641,7 @@
+ 				end(false);
+ 				return;
+ 			}
+-			t.sendBuild(api, bin.buffer, media, end);
++			t.sendBuild(api, bin.buffer, media, forceSaveType, end);
+ 		});
+ 	};
+ 	// Clear bytes of every image of the document, by the name Editor.bin gives it: opened with the document,
+@@ -663,22 +729,38 @@
+ 		}
+ 		finish();
+ 	};
+-	CPostMessageCryptoProvider.prototype.sendBuild = function(api, bin, media, end)
++	CPostMessageCryptoProvider.prototype.sendBuild = function(api, bin, media, forceSaveType, end)
+ 	{
+-		this.request("buildFile", {"bin": bin, "media": media}, function(err, res) {
++		var t = this;
++		this.request("buildFile", {"bin": bin, "media": media, "session": this.openSession}, function(err, res) {
+ 			if (err || !res || !res["file"])
+ 			{
+ 				end(false);
+ 				return;
+ 			}
+-			AscCommon.sendSaveFile(api.documentId, api.documentUserId, "output." + (res["ext"] || "docx"),
+-				api.asc_getSessionToken(), api.documentShardKey, api.documentWopiSrc, api.documentUserSessionId,
+-				new Uint8Array(res["file"]),
+-				function() { end(false); },
+-				function() { end(true); });
++			t.postSaveFile(api, "output." + (res["ext"] || "docx"), new Uint8Array(res["file"]), forceSaveType, end);
+ 		}, false, FILE_TIMEOUT);
+ 	};
+-	CPostMessageCryptoProvider.prototype.buildCryptedStart = function() { this.saveFile(); };
++	// AscCommon.sendSaveFile with forcesavetype: the Document Server keeps the session (status 6 to the integrator).
++	CPostMessageCryptoProvider.prototype.postSaveFile = function(api, title, data, forceSaveType, end)
++	{
++		var cmd = {"id": api.documentId, "userid": api.documentUserId, "tokenSession": api.asc_getSessionToken(), "outputpath": title};
++		var url = SAVE_URL + "/" + api.documentId + "?cmd=" + encodeURIComponent(JSON.stringify(cmd))
++			+ "&forcesavetype=" + forceSaveType;
++		if (api.documentShardKey)
++			url += "&" + Asc.c_sShardKeyName + "=" + encodeURIComponent(api.documentShardKey);
++		if (api.documentWopiSrc)
++			url += "&" + Asc.c_sWopiSrcName + "=" + encodeURIComponent(api.documentWopiSrc);
++		if (api.documentUserSessionId)
++			url += "&" + Asc.c_sUserSessionIdName + "=" + encodeURIComponent(api.documentUserSessionId);
++		var xhr = new XMLHttpRequest();
++		xhr.open("POST", url, true);
++		xhr.setRequestHeader("Content-Type", "application/octet-stream");
++		xhr.onload = function() { end(200 === xhr.status); };
++		xhr.onerror = function() { end(false); };
++		xhr.send(data);
++	};
++	CPostMessageCryptoProvider.prototype.buildCryptedStart = function() { this.saveFile(false); };
+ 	CPostMessageCryptoProvider.prototype.buildCryptedEnd = function(ok) {};
+ 	CPostMessageCryptoProvider.prototype.onUpdateFileAfterBuild = function() {};
+ 

@@ -1,0 +1,131 @@
+diff --git a/common/cryptoBridge.js b/common/cryptoBridge.js
+index af6933aa..060728fa 100644
+--- a/common/cryptoBridge.js
++++ b/common/cryptoBridge.js
+@@ -33,7 +33,9 @@
+  *   "onEncryption" event), "openFile" {title, url, session} -> {stream: ArrayBuffer, media: {name: ArrayBuffer}},
+  *   "buildFile" {bin: ArrayBuffer, media: {name: ArrayBuffer}, session} -> {file: ArrayBuffer, ext},
+  *   "encryptImage" {data: ArrayBuffer} -> {data: ArrayBuffer}, "decryptImage" {data: ArrayBuffer} -> {data: ArrayBuffer},
+- *   "downloadAs" {data, fileType}, "saved" {ok}, "execCommand" {command, param}, "systemMessage" <obj>.
++ *   "downloadAs" {data, fileType, paramXml, title, print, media: {name: ArrayBuffer}, fonts: {id: ArrayBuffer} | null}
++ *   -> {} once the host has delivered the file (see Export), "saved" {ok}, "execCommand" {command, param},
++ *   "systemMessage" <obj>.
+  * Events: "onEncryption" <obj> (forwarded to api.pluginMethod_OnEncryption), "save" {auto} (build, encrypt and
+  *   send the file to the Document Server through POST /savefile).
+  *
+@@ -62,6 +64,13 @@
+  * Formats: png, jpg, gif, bmp and svg are kept; any other format the browser can decode (webp, avif...) is
+  * converted to png first, like the Document Server does for plain uploads. EXIF orientation is not applied.
+  *
++ * Export. "Download as" and print go to the host, never to the Document Server: data is what the Document
++ * Server would convert (base64 text in encrypted mode: Editor.bin "DOCY;..." for an office format, the renderer
++ * stream for PDF and print), with every image of the document as for "buildFile", and for PDF the font files
++ * this editor loaded (decoded, by font file id): the renderer stream names fonts, x2t draws the text with the
++ * files it finds. The host converts with x2t in its page and downloads or prints the result; the editor stays
++ * blocked until it answers, and shows a download error if it fails or refuses the format.
++ *
+  * In encrypted mode the bridge also refuses everything that would hand document content to the Document
+  * Server in clear: images inserted by URL or pasted as HTML with remote images ("imgurls": the Document Server
+  * would download them itself), server-side conversions (download, print, mail merge) and chat messages.
+@@ -765,25 +774,95 @@
+ 	CPostMessageCryptoProvider.prototype.onUpdateFileAfterBuild = function() {};
+ 
+ 	// --- export ------------------------------------------------------------------------------------------
+-	// Returning true keeps sdkjs from sending the document to the Document Server for conversion. The host
+-	// handles the export on its own: end the action started by downloadAs, or the editor stays blocked.
++	// Returning true keeps sdkjs from sending the document to the Document Server for a conversion, whatever
++	// happens next. The action downloadAs started ends with the host's answer, or the editor stays blocked.
++	// Only "Download as" and print: another caller (mail merge) gets an error rather than a file.
+ 	CPostMessageCryptoProvider.prototype.cryptoDownloadAs = function(data, fileType, paramXml)
+ 	{
+-		var buf = (data instanceof Uint8Array) ? data.slice().buffer : data;
+-		this.notify("downloadAs", {"data": buf, "fileType": fileType, "paramXml": paramXml});
+ 		var api = getApi();
+-		if (api && this.downloadAction)
+-			api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, this.downloadAction);
++		var action = this.downloadAction;
+ 		this.downloadAction = undefined;
+ 		window.isCloudCryptoDownloadAs = undefined;
++		var end = function(ok)
++		{
++			if (!api)
++				return;
++			if (action)
++				api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, action);
++			if (!ok)
++				api.sendEvent("asc_onError", Asc.c_oAscError.ID.ConvertationSaveError, Asc.c_oAscError.Level.NoCritical);
++		};
++		var isPrint = Asc.c_oAscAsyncAction.Print === action;
++		if (!api || this.broken || !(isPrint || Asc.c_oAscAsyncAction.DownloadAs === action))
++		{
++			end(false);
++			return true;
++		}
++		var isPdf = Asc.c_oAscFileType.PDF === fileType || Asc.c_oAscFileType.PDFA === fileType;
++		var t = this;
++		this.collectMedia(api, function(media) {
++			var fonts = (media && isPdf) ? t.collectFonts() : null;
++			if (!media || (isPdf && !fonts) || t.broken)
++			{
++				end(false);
++				return;
++			}
++			t.request("downloadAs", {
++				"data": (data instanceof Uint8Array) ? data.slice().buffer : data,
++				"fileType": fileType,
++				"paramXml": paramXml,
++				"title": api.documentTitle,
++				"print": isPrint,
++				"media": media,
++				"fonts": fonts
++			}, function(err) {
++				if (err && window.console)
++					window.console.error("crypto bridge: export: " + err);
++				end(!err);
++			}, false, FILE_TIMEOUT);
++		});
+ 		return true;
+ 	};
++	// Decoded font files this editor loaded, by font file id: those it drew the document with. null if one
++	// cannot be read (x2t would draw its text with another font, or none).
++	CPostMessageCryptoProvider.prototype.collectFonts = function()
++	{
++		var loader = AscCommon.g_font_loader;
++		var files = (loader && loader.fontFiles) || [];
++		var fonts = {};
++		var count = 0;
++		try
++		{
++			for (var i = 0; i < files.length; i++)
++			{
++				var file = files[i];
++				if (0 !== file.Status || typeof file.stream_index !== "number" || file.stream_index < 0)
++					continue;
++				var stream = AscFonts["getFontStream"](file.stream_index);
++				fonts[file.Id] = stream["data"].slice(0, stream["size"]).buffer;
++				count++;
++			}
++		}
++		catch (e)
++		{
++			if (window.console)
++				window.console.error("crypto bridge: export: fonts: " + e);
++			return null;
++		}
++		return count > 0 ? fonts : null;
++	};
+ 
+ 	// --- images ------------------------------------------------------------------------------------------
+ 	CPostMessageCryptoProvider.prototype.addMedia = function(name, data)
+ 	{
+ 		var item = {data: data, url: createImageUrl(data, name)};
+ 		this.media[name] = item;
++		// The renderer behind print and PDF export writes a blob: image as g_oDocumentBlobUrls.getImageBase64(url),
++		// which leaves an unknown URL as is: x2t could not read it. Map ours to "media/<name>", as the renderer
++		// writes a Document Server URL; the host writes the image there for x2t ("downloadAs" media).
++		var blobs = AscCommon.g_oDocumentBlobUrls;
++		if (blobs && blobs.url2Base64)
++			blobs.url2Base64[item.url] = AscCommon.g_oDocumentUrls.mediaPrefix + name;
+ 		return item;
+ 	};
+ 	// Name of the image behind a Document Server URL of this document ("pathurls", /upload), or null.

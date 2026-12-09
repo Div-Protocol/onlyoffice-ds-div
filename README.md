@@ -3,7 +3,7 @@
 Image ONLYOFFICE Document Server 10.0.0.1 de DIV Protocol pour l'**édition chiffrée de bout en bout dans le navigateur**.
 
 En mode chiffré, le serveur de documents ne reçoit du contenu que sous forme de modifications `ENCRYPTED;…` et d'un fichier
-scellé `DIVENC01`. Les clés et la cryptographie sont dans la page qui intègre l'éditeur (l'hôte crypto du Drive, hors de ce dépôt).
+scellé par la page hôte (enveloppe `DIVENC02` du Drive). Les clés et la cryptographie sont dans la page qui intègre l'éditeur (l'hôte crypto du Drive, hors de ce dépôt).
 Le pont sdkjs ajouté ici ne contient ni clé ni code cryptographique : il transmet les demandes de sdkjs à la page par `postMessage`.
 Ce que cela protège, et ce que cela ne protège pas, est détaillé dans « Modèle de menace et limites ».
 
@@ -17,8 +17,11 @@ Ce dépôt ne contient que du code sous AGPL-3.0 (patchs de sdkjs, build, config
 | `patches/sdkjs/0002-encryption-worker-batch.patch` | déchiffrements groupés dans l'`EncryptionWorker` (tient 50 rédacteurs) |
 | `patches/sdkjs/0003-encrypt-own-changes-first.patch` | nos chiffrements passent avant les déchiffrements en attente |
 | `patches/sdkjs/0004-decrypted-save-chunks.patch` | une sauvegarde distante déchiffrée n'absorbe plus les premiers morceaux de la suivante (sauvegardes > 1,5 Mo) |
+| `patches/sdkjs/0005-forcesave-sessions.patch` | toute sauvegarde chiffrée est un forcesave (`/savefile?forcesavetype`, status 6) : la session, ses changements et la clé restent, plus de reconnexion des co-éditeurs ; `openFile` et `buildFile` portent la session (`<documentId>\|<openedAt>`) pour que l'hôte ouvre la base de la session ; sauvegarde périodique `save {auto}` sans blocage de l'éditeur |
+| `patches/sdkjs/0006-crypto-export.patch` | « Télécharger sous » et impression en mode chiffré : `cryptoDownloadAs` envoie à l'hôte ce que le DS aurait converti, avec les images et, pour le PDF, les polices chargées par l'éditeur ; l'éditeur attend la réponse de l'hôte ; les URL `blob:` des images sont déclarées au renderer comme `media/<nom>` |
 | `patches/server/0001-encrypted-save-refreshes-co-editors.patch` | après une sauvegarde chiffrée, le DS déconnecte les éditeurs chiffrés avec le code « update version » : ils rouvrent sur la nouvelle clé au lieu d'écrire dans la session close |
 | `patches/server/0002-reject-save-on-closed-session.patch` | le DS refuse (409) une sauvegarde arrivée sur une session déjà close par une sauvegarde : elle écraserait le fichier plus récent |
+| `patches/server/0003-waitauth-sends-openedat.patch` | un éditeur qui a attendu le premier (`waitAuth`) reçoit aussi `openedAt` : le mode chiffré s'en sert pour identifier la session (patch sdkjs 0005) |
 | `Dockerfile` | sdkjs v10.0.0.1 (commit vérifié) + patchs, build, minification terser ; image officielle et images Node épinglées par digest, terser et pkg par `package-lock.json` (`build/`) |
 | `rootfs/` | entrypoint (purge du cache, `JWT_SECRET` obligatoire), `local-production-linux.json` |
 | `test/smoke.sh` | test de fumée de l'image |
@@ -30,10 +33,13 @@ Ce dépôt ne contient que du code sous AGPL-3.0 (patchs de sdkjs, build, config
 - `server/DocService/docservice` recompilé (pkg, Node 20) depuis server `v10.0.0.169` : l'image officielle 10.0.0.1 est le
   build 10.0.0-169, pas le tag git `v10.0.0.1`, plus ancien, dont la config ne correspond pas. Version et build annoncés
   (10.0.0, 169) sont réécrits comme le fait build_tools, sinon web-apps demande de recharger la page.
-- Sauvegarde chiffrée en co-édition : sans le patch server, le DS clôt la session (changements effacés, nouvelle clé côté
-  intégrateur) sans prévenir les autres éditeurs, qui continuent sur l'ancienne clé ; leur sauvegarde suivante écrase le
-  fichier plus récent. Avec le patch, ils sont déconnectés avec le code 4008 et sdkjs déclenche `onRequestRefreshFile`.
-  Ce qu'un éditeur tape entre la sauvegarde d'un autre et sa propre réouverture est perdu.
+- Sauvegarde chiffrée en co-édition : toute sauvegarde chiffrée est un forcesave (patch sdkjs 0005, status 6) ; la
+  session, ses changements et la clé restent, les co-éditeurs continuent sans rechargement. `openFile` et `buildFile`
+  portent la session (`<documentId>|<openedAt>`, patch server 0003 pour l'éditeur qui a attendu le premier) : un
+  éditeur qui rejoint ouvre la base de la session, sur laquelle le DS rejoue les changements. Les patchs server 0001
+  (déconnexion 4008 des éditeurs chiffrés après une sauvegarde qui clôt la session) et 0002 (409 sur une session close)
+  restent des garde-fous pour un intégrateur qui sauvegarderait sans forcesave.
+- L'entrypoint efface le pid et la socket de supervisord : après un `docker restart`, docservice redémarre.
 - Polices, thèmes et caches JS (`x2t -create-js-cache`) générés au build : pas de redémarrage de docservice après le démarrage.
 - `GENERATE_FONTS=false`, `JWT_ENABLED=true`, `WOPI_ENABLED=false`, `DS_LOG_LEVEL=WARN` par défaut.
 - Plugins retirés : pas de marketplace, et `PLUGINS_ENABLED=false` (sinon le DS télécharge au démarrage des plugins non
@@ -77,6 +83,24 @@ En mode chiffré, le pont refuse ce qui donnerait du contenu en clair au DS : im
 avec des images distantes (commande `imgurls` : le DS irait les télécharger et les stockerait en clair), conversions côté
 serveur (téléchargement, impression, publipostage) et messages du chat. L'export passe par l'hôte (requête `downloadAs`).
 
+Export et impression en mode chiffré (Word, patch 0006) :
+
+- `cryptoDownloadAs` reçoit de sdkjs ce que le DS aurait converti, en base64 : l'Editor.bin (`DOCY;…`) pour un format
+  bureautique, le flux du renderer pour le PDF et l'impression. Le pont y joint toutes les images du document (comme
+  pour `buildFile`) et, pour le PDF, les fichiers de police que l'éditeur a chargés (décodés, par identifiant de
+  fichier) : le flux du renderer ne nomme que les polices, x2t dessine le texte avec les fichiers qu'il trouve.
+  L'hôte convertit avec x2t WASM dans sa page et télécharge le fichier, ou imprime le PDF depuis une frame cachée.
+  L'éditeur reste bloqué jusqu'à la réponse de l'hôte et affiche une erreur de téléchargement (-83) s'il échoue ;
+- le renderer écrit une image `blob:` via `g_oDocumentBlobUrls.getImageBase64`, qui laisse une URL inconnue telle
+  quelle : le pont y déclare ses URL comme `media/<nom>`, le chemin qu'il écrit pour une URL du DS en clair ;
+- seuls « Télécharger sous » et l'impression passent : tout autre appelant (publipostage) reçoit une erreur ;
+- formats produits par l'hôte du Drive (x2t WASM, build CryptPad 9.3.2) : docx, dotx, odt, ott, rtf, PDF et PDF/A.
+  Refusés : HTML, EPUB, FB2, images et DOCXF (x2t les produit avec le moteur de rendu du DS, absent du WASM) et TXT
+  (ce build écrit l'octet bas de chaque caractère, quel que soit l'encodage demandé, et une sortie UTF-16 vide).
+  L'hôte passe la liste des formats qu'il produit dans `encryptionKeys.saveFormats` : le pont la rend à web-apps par
+  `api.getSaveFormats()`, et « Télécharger sous » et « Enregistrer une copie » ne proposent que ceux-là. Un format
+  demandé quand même par l'API reçoit l'erreur de téléchargement (-83).
+
 Images en mode chiffré (Word) :
 
 - **ouvertes avec le document** : l'hôte les extrait (`openFile`, `media`), l'éditeur les affiche depuis des URL `blob:` ;
@@ -98,11 +122,17 @@ boîtes de dialogue natives et la file de chiffrement des modifications.
 
 Côté intégrateur :
 
-- sur `onRequestRefreshFile` (envoyé aux co-éditeurs après une sauvegarde), appeler `refreshFile()` avec la nouvelle
-  clé : le pont repart d'un état neuf (nouveau provider, file de chiffrement vidée). Détruire puis recréer l'éditeur
-  marche aussi ;
-- désactiver chat et plugins (`permissions.chat: false`, `customization.plugins: false`) pour que l'interface ne les
-  propose pas ;
+- `editorConfig.encryptionKeys = { cryptoMode: 1, hostOrigin, saveFormats: [<c_oAscFileType>…] }` : `saveFormats` liste
+  les formats d'export que la page sait produire (voir Export) ;
+- sur `onRequestRefreshFile` (envoyé par le patch server 0001 si une sauvegarde clôt la session), appeler `refreshFile()`
+  avec la nouvelle clé : le pont repart d'un état neuf (nouveau provider, file de chiffrement vidée). Détruire puis
+  recréer l'éditeur marche aussi ;
+- signer `document.permissions.chat: false` dans le jeton de la config (côté backend) : le DS refuse alors tout message
+  de chat et n'en relaie aucun, même envoyé directement sur le socket, et web-apps masque le chat. Le refus du pont ne
+  couvre que l'API de l'éditeur. Ajouter la permission dans le navigateur après signature ne marche pas : le DS
+  refuse la session si les permissions diffèrent du jeton. Désactiver aussi les plugins (`customization.plugins: false`) ;
+- le correcteur tourne dans un worker de l'iframe (`spell.wasm`) : seuls les dictionnaires sont téléchargés depuis le
+  DS, qui voit donc la langue mais aucun mot. Les commentaires (Word) passent dans les modifications chiffrées ;
 - ne jamais mettre de matériel de clé dans `encryptionKeys` : il transite par le DS.
 
 **Le DS n'impose pas le mode chiffré** : un document ouvert sans `encryptionKeys` est édité en clair. C'est le backend
@@ -124,13 +154,15 @@ Non protégé, par construction :
 - **`api.js` chargé depuis le DS par la page hôte** s'exécute dans l'origine de l'hôte, celle qui détient les clés.
   L'intégrateur doit embarquer sa propre copie relue d'`api.js` plutôt que la charger depuis le DS.
 - **Intégrité** : le DS peut rejouer, réordonner ou retenir des modifications chiffrées, et (secret JWT en main) forger un
-  callback de sauvegarde. Le backend doit refuser tout fichier non `DIVENC01` pour un document E2EE et tout callback sur
+  callback de sauvegarde. Le backend doit refuser pour un document E2EE tout fichier qui n'est pas une enveloppe chiffrée de l'hôte et tout callback sur
   une clé qui n'est plus la clé courante.
 - **Métadonnées** visibles du DS : titre, identifiants et noms des participants, rythme et taille des modifications,
   verrous, curseurs, et pour les images insérées : format, taille (à quelques octets près) et moment de l'insertion.
 - **Sauvegarde en co-édition** : le fichier est l'état de l'éditeur qui sauvegarde, une fois sa file de déchiffrement vidée.
-  Une modification d'un co-éditeur acceptée par le DS mais pas encore reçue par cet éditeur, ou tapée entre la sauvegarde
-  et la réouverture, est perdue.
+  Une modification d'un co-éditeur acceptée par le DS mais pas encore reçue par cet éditeur n'y est pas : elle reste
+  dans la session et entre dans la sauvegarde suivante.
+- **Changements hors du Drive** : quand le dernier éditeur ferme sans sauvegarder, les changements chiffrés restent dans
+  la mémoire du DS (pas de base de données dans cette image) ; un redémarrage de docservice les perd.
 
 ## Publication et déploiement
 
